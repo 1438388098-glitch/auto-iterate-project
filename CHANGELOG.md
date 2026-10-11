@@ -5,8 +5,14 @@ All notable changes to auto-iterate-project are documented here.
 ## 1.16.0 (2026-10-10)
 
 "Forward growth" release (1.16 direction doc, dual-subagent audited before
-implementation): turn the loop from a patch supplier into a direction
-finder. Suite 349 → 377.
+implementation): four mechanisms — one deterministic new-direction supply
+path (`user-gap`), two visibility instruments (supply-mix warning + origin
+settlement, round type snapshots), one opt-in quota ratchet. The decision
+layer is deliberately unchanged: an isolated A/B run (same seed backlog, same
+10 rounds, 1.15.0 vs 1.16.0 engine) measured selection as bit-identical with
+the ratchet off, and the end-to-end difference as supply-driven — on one
+target repo, 0 → 5 feature candidates mined and 3 → 6 rounds of real work
+before the deterministic supply ran out. Suite 349 → 377.
 
 ### Added
 
