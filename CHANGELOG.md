@@ -6,7 +6,7 @@ All notable changes to auto-iterate-project are documented here.
 
 "Forward growth" release (1.16 direction doc, dual-subagent audited before
 implementation): turn the loop from a patch supplier into a direction
-finder. Suite 349 → 373.
+finder. Suite 349 → 377.
 
 ### Added
 
@@ -53,12 +53,37 @@ finder. Suite 349 → 373.
 
 - `mine` scanned README twice on Windows (case-insensitive `exists()` made
   `README.md` and `readme.md` the same file) — duplicate findings per doc.
+- **The recommended batch was invisible past the ranking head** (found by an
+  isolated 1.15-vs-1.16 A/B run: same seed backlog, same 10 rounds, engine
+  swapped — the defect is pre-existing in both versions, not a 1.16
+  regression): `round-prep` built `recommended` from the ranked head only
+  (`pending[:top]`) and `backlog-rank --top N` truncated identically. Once
+  origin quotas select entries ranking below the head — the normal case when
+  predicted candidates hold the top positions via the calibration bonus — the
+  batch came back partially reported (measured: 4 selected, 1–2 reported), so
+  a loop opening its round from that view did a quarter to a half of the work
+  the scheduler had picked. Both outlets now share one helper,
+  `state.select_batch_view`: the head stays the context size, every `selected`
+  entry is always kept, and `round-prep` reports `recommended_overflow` when
+  it had to add batch members beyond `--top`.
+- **Prediction-ratchet tier 3 accepted weaker evidence than tier 2** (same A/B
+  run): the tier-3 gate checked samples and hit rate but not calibration, so an
+  account with `done=8`, `success=0.8`, `calibration=0.5` earned the wider
+  quota while failing the tier-2 gate — a non-monotone trust ladder in which the
+  broader quota was unlocked by the weaker evidence. Calibration ≥ 1.0 is now a
+  prerequisite of both tiers (`PREDICTED_RATCHET_TIER3_CALIBRATION`), and the
+  monotonicity is pinned by a golden test over the (done × success ×
+  calibration) grid. The ratchet is default off, so no existing run changes
+  behavior.
 
 ### Tests
 
 - `SupplyMixTests` (7), `UserGapScannerTests` (5), `PredictedRatchetTests`
-  (5), `FieldTestLedgerTests` (5); the corrupt-state clean-error table gains
-  a `field_test_runs` row. Suite 349 → 373, all green.
+  (5 + monotonicity golden), `FieldTestLedgerTests` (5),
+  `BatchVisibilityTests` (3: the A/B repro through `round-prep` and
+  `backlog-rank --top`, plus the helper's order/overflow contract); the
+  corrupt-state clean-error table gains a `field_test_runs` row.
+  Suite 349 → 377, all green.
 
 ## 1.15.0 (2026-10-10)
 
