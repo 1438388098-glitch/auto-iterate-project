@@ -35,7 +35,9 @@ finder. Suite 349 → 377.
   the predicted-origin quota escalate with the prediction account's proven
   hit rate via a single outlet, `effective_predicted_quota`: done ≥ 3 with
   success ≥ 0.6 and calibration ≥ 1.0 → quota at least 2; done ≥ 8 with
-  success ≥ 0.7 → at least 3. Ratchet-only: static `null` stays uncapped and
+  success ≥ 0.7 and calibration ≥ 1.0 → at least 3 (the calibration floor is
+  shared by both tiers — see Fixed, it was tier-2-only at first cut).
+  Ratchet-only: static `null` stays uncapped and
   static `0` stays an explicit ban; thresholds are module constants, not
   config. Default off is bit-identical to 1.15; the late-run valve stays
   orthogonal. Init flags `--predicted-ratchet/--no-predicted-ratchet`,
