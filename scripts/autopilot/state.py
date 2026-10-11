@@ -485,8 +485,14 @@ def effective_saturation_threshold(cfg):
 PREDICTED_RATCHET_TIER2_DONE = 3       # = PREDICTED_SAMPLE_FLOOR，样本足够才谈兑现
 PREDICTED_RATCHET_TIER2_SUCCESS = 0.6  # 兑现率 ≥0.6 且校准 ≥1.0 → 配额升到 2
 PREDICTED_RATCHET_TIER2_CALIBRATION = 1.0
-PREDICTED_RATCHET_TIER3_DONE = 8       # 样本 ≥8 且兑现率 ≥0.7 → 升到 3（封顶档）
+PREDICTED_RATCHET_TIER3_DONE = 8       # 样本 ≥8 且兑现率 ≥0.7 且校准 ≥1.0 → 升到 3（封顶档）
 PREDICTED_RATCHET_TIER3_SUCCESS = 0.7
+# 校准门槛是三档的**共同前提**，不是二档专属（实测修正 2026-10-11）：原判据里
+# 三档只查样本与兑现率，于是存在「够三档却不够二档」的账本（done=8、
+# success=0.8、calibration=0.5 就是实测出的那一例）——信任阶梯在更宽的配额
+# 上反而要求更弱的证据，非单调。预测被评低于其自称价值（校准<1.0）说明预测
+# 系统性高估，恰是最不该加注的情形；样本多不能替代成色。
+PREDICTED_RATCHET_TIER3_CALIBRATION = 1.0
 
 
 def effective_predicted_quota(cfg, predicted_account):
@@ -496,8 +502,9 @@ def effective_predicted_quota(cfg, predicted_account):
     - 静态 0（显式禁预测）→ 恒 0——用户禁令优先于任何自动行为；
     - predicted_ratchet 关闭（默认）→ 恒静态值，行为与 1.15 逐位一致；
     - 开启时按预测子账兑现率升档：done≥3 且 success_rate≥0.6 且
-      calibration≥1.0 → 至少 2；done≥8 且 success_rate≥0.7 → 至少 3。
-      样本不足（新 run done=0）回落静态值。"""
+      calibration≥1.0 → 至少 2；done≥8 且 success_rate≥0.7 且
+      calibration≥1.0 → 至少 3。校准是三档共同前提（阶梯单调：够三档
+      必够二档）。样本不足（新 run done=0）回落静态值。"""
     static = (cfg or {}).get("max_predicted_per_round")
     if static is None:
         return None
@@ -519,13 +526,31 @@ def effective_predicted_quota(cfg, predicted_account):
     success = _num("success_rate")
     calibration = _num("calibration", 1.0)
     if (done >= PREDICTED_RATCHET_TIER3_DONE
-            and success >= PREDICTED_RATCHET_TIER3_SUCCESS):
+            and success >= PREDICTED_RATCHET_TIER3_SUCCESS
+            and calibration >= PREDICTED_RATCHET_TIER3_CALIBRATION):
         return max(static, 3)
     if (done >= PREDICTED_RATCHET_TIER2_DONE
             and success >= PREDICTED_RATCHET_TIER2_SUCCESS
             and calibration >= PREDICTED_RATCHET_TIER2_CALIBRATION):
         return max(static, 2)
     return static
+
+
+def select_batch_view(entries, limit):
+    """头部视图必须完整含推荐批次（单出口，2026-10-11 实测修正）。
+
+    `limit` 是**上下文头部**（给读者足够条目细节），不是硬上限：调度的约束
+    （origin 配额 / 类型配额 / late_run 阀）会把批次成员推到排序列头部之外，
+    此时截断视图会**静默少报**——排队列里预测候选按分数占满头部是常态，
+    实测默认配置下每轮实际选中 4 条而头部口径只报 1 条，照它开轮的循环每轮
+    少干 3/4 的活。批次必须始终可见，否则「选了什么」这个契约在消费者侧失真。
+
+    返回 (visible, overflow)：visible = head ∪ 头部之外的 selected，保持排序列
+    顺序（selected 必在 head 之后，直接拼接即可）；overflow = 补回的批次成员
+    数，>0 即说明 limit 落在批次尾部之前，可观测。"""
+    head = list(entries[:limit])
+    tail = [entry for entry in entries[limit:] if entry.get("selected")]
+    return head + tail, len(tail)
 
 
 def saturated_types(state, threshold=2):

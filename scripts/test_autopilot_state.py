@@ -2917,13 +2917,36 @@ class PredictedRatchetTests(RepoTest):
         # 二档：done≥3 + success≥0.6 + calibration≥1.0
         self.assertEqual(ap_state.effective_predicted_quota(
             cfg, self._account(done=3, success_rate=0.6, calibration=1.0)), 2)
-        # 三档：done≥8 + success≥0.7（封顶档）
+        # 三档：done≥8 + success≥0.7 + calibration≥1.0（封顶档）
         self.assertEqual(ap_state.effective_predicted_quota(
             cfg, self._account(done=8, success_rate=0.7, calibration=1.0)), 3)
+        # 校准是三档共同前提（2026-10-11 实测修正）：够三档但成色不足 → 回落
+        # 静态，而不是「更宽的配额由更弱的证据解锁」。实测那一例就是
+        # done=8、success=0.8、calibration=0.5 —— 旧判据给 3 档。
+        self.assertEqual(ap_state.effective_predicted_quota(
+            cfg, self._account(done=8, success_rate=0.8, calibration=0.5)), 1)
         # 静态更高时取 max（棘轮不降）
         self.assertEqual(ap_state.effective_predicted_quota(
             {"max_predicted_per_round": 2, "predicted_ratchet": True},
             self._account(done=3, success_rate=0.6, calibration=1.0)), 2)
+
+    def test_tier3_implies_tier2_monotone_ladder(self):
+        """阶梯单调性金样：信任越高的档位不能要求越弱的证据——凡判到 3 档的
+        账本，二档判据必须同时成立（旧判据存在反例：done=8、success=0.8、
+        calibration=0.5）。"""
+        cfg = {"max_predicted_per_round": 1, "predicted_ratchet": True}
+        for done in (0, 3, 8, 20):
+            for success in (0.0, 0.6, 0.7, 0.9):
+                for calib in (0.5, 1.0, 1.4):
+                    account = self._account(done=done, success_rate=success, calibration=calib)
+                    quota = ap_state.effective_predicted_quota(cfg, account)
+                    if quota == 3:
+                        self.assertTrue(
+                            done >= ap_state.PREDICTED_RATCHET_TIER2_DONE
+                            and success >= ap_state.PREDICTED_RATCHET_TIER2_SUCCESS
+                            and calib >= ap_state.PREDICTED_RATCHET_TIER2_CALIBRATION,
+                            "tier-3 without tier-2: done=%s success=%s calib=%s"
+                            % (done, success, calib))
 
     def test_mark_selection_uses_ratcheted_quota(self):
         entries = [
@@ -6163,10 +6186,12 @@ class RoundPrepTests(RepoTest):
         self.assertEqual(prep["next_round_number"], 2)
         self.assertIn("current_round is open", " ".join(prep["warnings"]))
 
-    def test_top_limits_candidates_and_reports_withheld(self):
+    def test_top_limits_the_context_head_when_the_batch_fits(self):
         self._seed(6)
         prep = json.loads(self.run_state("round-prep", "--top", "2").stdout)
+        # 6 条同类型 → 类型配额把批次收窄到头部之内 → 无补回，--top 仍是头部上限
         self.assertEqual(len(prep["candidates"]), 2)
+        self.assertEqual(prep["recommended_overflow"], 0)
         self.assertEqual(prep["withheld"], 4)
 
     def test_top_zero_is_rejected(self):
@@ -6194,6 +6219,93 @@ class RoundPrepTests(RepoTest):
         result = self.run_state("round-prep")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("not initialized", result.stderr.lower())
+
+
+class BatchVisibilityTests(RepoTest):
+    """2026-10-11 隔离 A/B 实测修正：头部截断视图会静默少报推荐批次。
+
+    复现条件（1.15 与 1.16 都有，非版本回归）：预测候选靠已兑现子账的校准
+    加成按分数占满排序列头部，origin 配额把批次的观测回填推到头部之外——
+    实测默认配置每轮实际选中 4 条，而 round-prep 的旧口径把批次截到头部
+    只剩 1~2 条，`backlog-rank --pending-only --top 5`（SKILL.md 推荐给循环
+    的用法）同样只报 1~2 条。照截断视图开轮的循环每轮少干一半到 3/4 的活。
+    """
+
+    def _seed_predicted_dominated_head(self):
+        """3 条已兑现 predicted（子账 done=3 → 校准加成生效）+ 4 条 pending
+        predicted（value 5）+ 12 条 pending observed（value 4）。排序列头部
+        5 条全为 predicted，批次 = 1 predicted + 3 observed，后两条落在头部之外。"""
+        self.run_state("init")
+        rows = []
+        for i in range(3):
+            rows.append({
+                "id": "candidate-%03d" % (i + 1), "title": "predicted history %d" % i,
+                "reason": "seed", "type": "feature", "risk": 1, "depends_on": [],
+                "value": 4, "effort": 2, "status": "completed", "round": i + 1,
+                "origin": "predicted", "confidence": 0.9,
+                "review_score": 4 if i % 2 else 5,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00",
+            })
+        pred_types = ("feature", "bugfix", "refactor", "test")
+        for i in range(4):
+            rows.append({
+                "id": "candidate-%03d" % (101 + i), "title": "predicted supply %d" % i,
+                "reason": "seed", "type": pred_types[i], "risk": 1, "depends_on": [],
+                "value": 5, "effort": 2, "status": "pending", "origin": "predicted",
+                "confidence": 1.0, "evidence": "seed | predicted supply",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00",
+            })
+        obs_types = ("bugfix", "refactor", "test", "docs")
+        for i in range(12):
+            rows.append({
+                "id": "candidate-%03d" % (201 + i), "title": "observed supply %d" % i,
+                "reason": "seed", "type": obs_types[i % 4], "risk": 2, "depends_on": [],
+                "value": 4, "effort": 2, "status": "pending", "origin": "observed",
+                "evidence": "seed | observed supply",
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "updated_at": "2026-01-01T00:00:00+00:00",
+            })
+        (self.repo / ".autopilot" / "backlog.json").write_text(
+            json.dumps({"next_id": 900, "candidates": rows}, ensure_ascii=False),
+            encoding="utf-8")
+
+    def test_round_prep_recommended_carries_the_whole_batch(self):
+        self._seed_predicted_dominated_head()
+        prep = json.loads(self.run_state("round-prep").stdout)
+        ids = [c["id"] for c in prep["candidates"]]
+        selected = [c["id"] for c in prep["candidates"] if c.get("selected")]
+        # 旧口径在同样输入下只报 2 条（头部 5 条里 1 条 predicted 入选，
+        # 第 5 条恰为观测）——批次必须满额且完整可见
+        self.assertEqual(len(prep["recommended"]), 4)
+        self.assertEqual(prep["recommended"], selected)
+        # 批次成员都带细节，开轮不必再补一次 backlog-rank
+        self.assertTrue(set(prep["recommended"]).issubset(set(ids)))
+        self.assertGreater(prep["recommended_overflow"], 0)
+        self.assertEqual(prep["withheld"], 16 - len(ids))
+
+    def test_backlog_rank_top_keeps_the_selected_batch(self):
+        self._seed_predicted_dominated_head()
+        ranked = json.loads(self.run_state(
+            "backlog-rank", "--pending-only", "--top", "5", "--brief").stdout)
+        selected = [c["id"] for c in ranked if c.get("selected")]
+        self.assertEqual(len(selected), 4)
+        prep = json.loads(self.run_state("round-prep").stdout)
+        self.assertEqual(selected, prep["recommended"])
+        # --top 仍是上下文头部：头部 5 条一个不少、顺序一致
+        self.assertEqual([c["id"] for c in ranked][:5],
+                         [c["id"] for c in prep["candidates"]][:5])
+
+    def test_select_batch_view_order_preserving_and_overflow_counted(self):
+        entries = [{"id": i, "selected": i in (0, 3)} for i in range(5)]
+        visible, overflow = ap_state.select_batch_view(entries, 2)
+        self.assertEqual([e["id"] for e in visible], [0, 1, 3])
+        self.assertEqual(overflow, 1)
+        visible, overflow = ap_state.select_batch_view(entries, 9)
+        self.assertEqual([e["id"] for e in visible], [0, 1, 2, 3, 4])
+        self.assertEqual(overflow, 0)
+        self.assertEqual(ap_state.select_batch_view([], 3), ([], 0))
 
 
 # ---- 分层验证（1.9 goal：轮间 smoke <60s，全量留给边界轮）----

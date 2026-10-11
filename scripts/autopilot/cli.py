@@ -527,7 +527,9 @@ def build_parser():
     )
     backlog_rank_parser.add_argument("--repo", default=".")
     backlog_rank_parser.add_argument("--top", type=int, metavar="N", default=None,
-                                     help="Print at most N entries (positive integer); the recommended batch stays in the head")
+                                     help="Print at most N entries (positive integer); entries the scheduler "
+                                          "selected are always kept, even beyond N (quotas can push the batch "
+                                          "past the head)")
     backlog_rank_parser.add_argument("--pending-only", action="store_true",
                                      help="Drop completed/blocked history and print only pending/picked entries")
     backlog_rank_parser.add_argument("--brief", action="store_true",
@@ -570,7 +572,9 @@ def build_parser():
     )
     prep_parser.add_argument("--repo", default=".")
     prep_parser.add_argument("--top", type=int, metavar="N", default=None,
-                             help="Candidates to include (positive integer; default candidates_per_round + 1)")
+                             help="Candidates to include as context (positive integer; default "
+                                  "candidates_per_round + 1); the full selected batch is always "
+                                  "included even beyond N")
     prep_parser.set_defaults(func=commands.cmd_round_prep)
 
     check_parser = subparsers.add_parser("check", help="Check stop conditions")

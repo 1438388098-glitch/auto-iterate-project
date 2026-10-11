@@ -1995,17 +1995,23 @@ def cmd_backlog_rank(args):
         # The loop only ever picks pending work; the completed/blocked tail is
         # history that ranking keeps for its statistics, not for the reader.
         ranked = [entry for entry in ranked if entry.get("status") in ("pending", "picked")]
+    overflow = 0
     if top is not None:
-        ranked = ranked[:top]
+        # --top 是上下文头部，不是硬上限：批次成员（selected）必须留在视图里，
+        # 否则读 selected 挑活的循环会漏掉整批被配额推到头部之外的成员
+        # （单出口 state.select_batch_view，2026-10-11 实测修正）。
+        ranked, overflow = state.select_batch_view(ranked, top)
     if getattr(args, "brief", False):
         ranked = [brief_rank_entry(entry) for entry in ranked]
     print(json.dumps(ranked, indent=2, ensure_ascii=False))
     if len(ranked) < total:
         # Say what was withheld: a silently truncated ranking reads as "this is
         # all there is" and hides the below-floor quick wins at the tail.
+        kept = (" The full selected batch was kept ({} entry/entries beyond "
+                "--top).".format(overflow) if overflow else "")
         print(
-            "[INFO] backlog-rank: showing {} of {} candidates (--top/--pending-only). "
-            "Drop the flags for the full ranking.".format(len(ranked), total),
+            "[INFO] backlog-rank: showing {} of {} candidates (--top/--pending-only).{} "
+            "Drop the flags for the full ranking.".format(len(ranked), total, kept),
             file=sys.stderr,
         )
     return 0
@@ -3408,9 +3414,14 @@ def cmd_round_prep(args):
         # without dragging the whole backlog into the round's context.
         top = int(cfg.get("candidates_per_round") or 4) + 1
     pending = [entry for entry in ranked if entry.get("status") in ("pending", "picked")]
-    payload["candidates"] = [brief_rank_entry(entry) for entry in pending[:top]]
-    payload["recommended"] = [entry["id"] for entry in pending[:top] if entry.get("selected")]
-    payload["withheld"] = max(0, len(pending) - len(payload["candidates"]))
+    # 批次必须完整落在 candidates 里（单出口 state.select_batch_view）：
+    # `top` 只是上下文头部，origin/类型配额会把批次成员推到头部之外，
+    # 截断视图会静默少报——实测默认配置下每轮选中 4 条而头部口径只报 1 条。
+    visible, overflow = state.select_batch_view(pending, top)
+    payload["candidates"] = [brief_rank_entry(entry) for entry in visible]
+    payload["recommended"] = [entry["id"] for entry in visible if entry.get("selected")]
+    payload["recommended_overflow"] = overflow
+    payload["withheld"] = max(0, len(pending) - len(visible))
 
     # 有效性与缓存内容：状态已在 payload["analysis"] 里（含 commits_behind），
     # 只有 fresh 才需要读缓存文件本体——ctx 带出的已解析文档优先，无 ctx
