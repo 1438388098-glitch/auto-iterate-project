@@ -2,7 +2,7 @@
 
 # Auto Iterate Project
 
-版本 1.16.0 — 发布历史见 [CHANGELOG.md](CHANGELOG.md)。
+版本 1.16.1 — 发布历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 在 agent 会话中自动迭代任意 git 项目：分析仓库、挑选下一个高价值改进、实施小步变更、验证、提交，然后循环往复，直到达成目标，或配置的预算（轮数 / 分钟数 / token 数 / 绝对截止时间）用尽。
 
@@ -26,7 +26,7 @@ skill 的入口是 [SKILL.md](SKILL.md) —— agent 读取它、运行 `detect-
 ## 一轮如何运作
 
 1. **check** —— 确定性的停止条件、预算与 `action_hint`（work / mine / expand / stop）。
-2. **mine** —— 七个扫描器把仓库事实（标记、被吞掉的异常、语法错误、测试缺口、热点、死导出、文档漂移）转化为有证据支撑的 backlog 候选；基于判断的 Deep Expansion 遍历轮换的 16 视角（lens）集合，属于第二波，绝不作为第一波。
+2. **mine** —— 八个扫描器把仓库事实（标记、被吞掉的异常、语法错误、测试缺口、热点、死导出、文档漂移、用户缺口）转化为有证据支撑的 backlog 候选；基于判断的 Deep Expansion 遍历轮换的 16 视角（lens）集合，属于第二波，绝不作为第一波。
 3. **rank** —— 按每轮期望价值为候选打分，带多样性配额、价值下限、依赖解锁，以及透明的 `score_breakdown`。
 4. **implement → verify → commit** —— 每个候选自成独立单元；每 N 轮做一次完整验证，且提交前必定验证；对每个暂存 diff 做密钥扫描。
 5. **record** —— 轮历史、token 记账、每 10 轮一份阶段报告、`finish` 时的一次复盘。
@@ -38,8 +38,9 @@ skill 的入口是 [SKILL.md](SKILL.md) —— agent 读取它、运行 `detect-
 - **安全护栏**：绝不重写 git 历史，未经配置绝不 push，拒绝把既有的用户改动吸收进 autopilot 提交；`allow_paths`/`deny_paths` 白名单；密钥模式（AWS / 私钥 / GitHub / Slack / Google / `sk-*` / JWT）。
 - **实测加固（1.12.x → 1.14.x）**：调度字段跨边界轮不再回指、批量冲刷对账点名漏 stage 的轮内产物、branch-gc 可回收已完成 run 的分支、Git Bash 会话适配、每波扩展产出统计、运行报告附待办交接清单——每项修复都溯源到一次无人值守运行的实测失败。1.14 新增表驱动配置校验器（带覆盖守卫）、backlog 账本防护（重复 id、重复拾取、picked 孤儿自愈）、评分数学修正（预测校准、40% 截断、尾期安全阀），以及一套审计节奏：每夜 run 的自身 diff 都会由全新 subagent 对抗复审——已有两次复审抓回了本 run 自己修复引入的回归。
 - **分支生命周期**：feature 模式的运行会回收失效的 `autopilot/*` 分支——`init` 清理已合并的遗留分支，`finish` 在运行分支已合并后将其删除，`branch-gc` 在后续合并之后清理。未合并的工作永不删除。
-- **确定性 helper**：以上一切通过 `scripts/autopilot_state.py`（Python 3.6+，仅标准库）运行，由一套精简的测试覆盖，横跨 Linux 与 Windows 上的 3.8–3.13（`--smoke` 用于约 1 秒、视机器而定的轮循环检查）。
+- **确定性 helper**：以上一切通过 `scripts/autopilot_state.py`（Python 3.8+，仅标准库）运行，由一套精简的测试覆盖，横跨 Linux 与 Windows 上的 3.8–3.13（`--smoke` 用于约 1 分钟、视机器而定的快类检查）。
 - **观测面板（可选）**：一个仅限 127.0.0.1 访问的只读 web 面板，在运行开始时打开——进化树（domain → module → file）与逐轮卡片流并排展示，支持回放。树在 init 时由一次全项目扫描播种（state.project_map：完整骨架、每模块文件数），各轮再把活动叠加其上；token 统计是"变更等价"的代理指标，并非 LLM 用量。纯标准库实现；主循环从不依赖它（`dashboard --stop` 可将其关闭）。
+- **向前生长（1.16）**：四个机制——确定性的新方向供给路径（`user-gap` 扫描器，mine 的第 8 个、唯一从事实产出 feature 供给的：文档声称但缺失的命令/flag、没有实现的路线图项）、两件可见性仪表（逐轮类型快照与「在缝补、不在生长」告警，复盘按 observed/expansion/predicted 做 origin 结算）、一个可选的预测棘轮（默认关——预测子账兑现率达标后 predicted 配额 1→2→3 升档；关闭时决策层不变），以及外部实测台账（`field-test-record` 记录对其他仓库的无人值守运行）。
 
 ## 安装
 
@@ -58,11 +59,11 @@ skill 的入口是 [SKILL.md](SKILL.md) —— agent 读取它、运行 `detect-
 ```bash
 # full suite (Windows example; use python3/python consistently elsewhere)
 py -3.13 scripts/test_autopilot_state.py
-# layered verification (1.9+): between-round fast check (~1s, machine-dependent; fast classes)
+# layered verification (1.9+): between-round fast check (~1 min, machine-dependent; fast classes)
 py -3.13 scripts/test_autopilot_state.py --smoke
 # parallel variants (full / smoke subset)
 py -3.13 scripts/test_autopilot_state.py --jobs 4
 py -3.13 scripts/test_autopilot_state.py --jobs 4 --smoke
 ```
 
-CI 在 Python 3.8 与 3.13、Ubuntu 与 Windows 上运行该测试套件。helper 以 Python 3.6+ 为目标，坚持仅依赖标准库的策略。
+CI 在 Python 3.8 与 3.13、Ubuntu 与 Windows 上运行该测试套件。helper 以 Python 3.8+ 为目标，坚持仅依赖标准库的策略。

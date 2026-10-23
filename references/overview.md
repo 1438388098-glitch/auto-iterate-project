@@ -1,6 +1,6 @@
 # Auto Iterate Project
 
-Version 1.16.0 — see [../CHANGELOG.md](../CHANGELOG.md) for release history.
+Version 1.16.1 — see [../CHANGELOG.md](../CHANGELOG.md) for release history.
 
 Automatically iterate any git project inside an agent session: analyze the repository, pick the next high-value improvement, implement small changes, verify, commit, and loop until a goal is met or configurable round/time/token limits are reached.
 
@@ -19,7 +19,7 @@ Works with opencode, Claude Code, Codex, and other agent runtimes (auto-detected
 - **Post-goal direction prediction (Wave 0)**: `goal-met --next-step` seeds causal follow-ups with a hit-rate feedback loop.
 - **Deep Expansion & anti-idle**: thin backlog is never a stop — rotate the 16-lens set (see `references/expansion-lenses.md`).
 - **Early-stop hard gates**: `finish` is refused while budgets remain and ready work exists unless `--force`.
-- **Observation dashboard (1.8+)**: read-only web panel (`autopilot dashboard`) — an evolution tree (domain → module → file) beside a per-round card stream, with replay and a pending-direction board. Binds to 127.0.0.1 only, reads `.autopilot/` state and git history without writing, self-exits after 30 idle minutes; `config-set --dashboard` enables it and every `begin-round` then keeps it alive. Failures never block the loop.
+- **Observation dashboard (1.8+)**: read-only web panel (`autopilot dashboard`) — an evolution tree (domain → module → file) beside a per-round card stream, with replay and a pending-direction board. Binds to 127.0.0.1 only, reads `.autopilot/` state and git history and writes nothing except its lifecycle file `.autopilot/dashboard.json`, self-exits after 30 idle minutes; `config-set --dashboard` enables it and every `begin-round` then keeps it alive. Failures never block the loop.
 - **Safety rails**: refuses to commit user changes, never rewrites history, defaults to no pushing.
 - **Branch lifecycle (1.10+)**: feature-mode runs no longer pile up dead `autopilot/<run-id>` branches. `init` prunes already-merged leftovers; `finish` reclaims the run branch when it is already merged; `branch-gc` cleans up after you merge a kept branch later. Unmerged work is never deleted.
 
@@ -34,7 +34,7 @@ Ship surface is `SKILL.md`, `scripts/`, `references/`, and `agents/`. Copy (or l
 
 If you keep a git clone of this repository, prefer a directory junction (Windows) or symlink (macOS/Linux) so `git pull` upgrades the installed skill in place. Keep the clone on a stable branch — a checkout changes the installed skill.
 
-The helper script is standalone and works on Windows, macOS, and Linux (Python 3.6+).
+The helper script is standalone and works on Windows, macOS, and Linux (Python 3.8+).
 
 ## Quick Start
 

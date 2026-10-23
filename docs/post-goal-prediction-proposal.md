@@ -332,4 +332,4 @@ expected_value
 3. **`max_predicted_per_round` 默认 1**：是否过严/过松？  
 4. **goal-chain 加成上限 1.08**：是否接受（刻意小于 unlock 0.15）？  
 5. **block → refuted（不回 open）**：是否接受「失败假设不回流刷分」？  
-6. **是否需要** `seed-list` / `seed-outcome` 显式命令（当前计划用自动回写，可不加）？
+6. **是否需要** `seed-list` / `seed-outcome` 显式命令——**已关闭**（2026-10-23 改判：被自动回写取代，显式命令从未实施；种子状态经 `check --brief` 的 `expansion.seeds` 读取、随轮结果自动结算）。

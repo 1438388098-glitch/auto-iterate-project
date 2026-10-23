@@ -2,6 +2,96 @@
 
 All notable changes to auto-iterate-project are documented here.
 
+## 1.16.1 (2026-10-23)
+
+Hardening and drift-fix batch on top of 1.16.0: push/stop/crash-recovery
+behavior corrections from field findings, a pure-data command-surface module,
+and the documentation brought back in sync with the code (scanner count,
+init-flag list, example config, dashboard write contract). No decision-layer
+change.
+
+### Fixed
+
+- **A `git push` timeout no longer hard-kills the round**: an overrunning push
+  used to be killed and surfaced as exit 2 (a hard failure); it now degrades to
+  the same WARN soft path as a plain non-zero exit — a push problem still never
+  marks the run failed.
+- **`dashboard --stop` no longer deletes the registration record when the kill
+  fails**: the pid-file record is kept (with a loud audit warning) instead of
+  being removed, so a half-dead server stays discoverable and stoppable.
+- **`begin-round` self-heals the "terminal candidates + round not closed" crash
+  state**: a crash inside `_close_round`'s double-write window used to leave
+  candidates marked terminal with the round still open; `begin-round` now
+  reconciles that state (and never reverts already-billed candidates).
+- **`.autopilot/dashboard.json` gains a `hostname` field**: on a shared drive,
+  a lifecycle file written by another host is refused (its pid is not
+  signalable) instead of being killed blindly.
+- **CJK computer names no longer crash the dashboard HTTP bind** (`getfqdn`
+  returning non-ASCII crashed the bind on a non-UTF code page) — the root
+  cause of the environment-sensitive failures in parallel test runs.
+- Docs: the two P0 drifts — the Chinese README still counted seven scanners
+  (the 8th, `user-gap`, shipped in 1.16.0), and config.md's init-flag list
+  omitted `--predicted-ratchet`/`--no-predicted-ratchet` although the file's
+  own `predicted_ratchet` section documented them.
+
+### Added
+
+- `scripts/autopilot/surface.py` — the command surface (subcommand → argument
+  spec) as a pure-data module, removing the miner→cli layering inversion;
+  `from_parser` cross-checks the declared surface against the real argparse
+  parsers.
+- Three private `check_view` helpers that had become load-bearing elsewhere are
+  promoted to named functions.
+- mine's command-surface degradation is now visible instead of silent (when
+  argparse parsing is unavailable the scanner surface degrades — it now says
+  so).
+- Corrupt state/backlog errors now suggest restoring the kept `.bak`
+  generation first, before reaching for re-init.
+
+### Changed
+
+- **Python floor declared 3.8+** (was 3.6+), aligning the promise with what CI
+  actually tests (3.8–3.13); 3.6 leaves it untested and EOL. The
+  3.6-compatible shims in the production code are kept — this is a declaration
+  alignment, not a code change.
+- git subprocess invocations force `LC_ALL=C`, removing mojibake from
+  localized git messages on Chinese Windows.
+- Windows subprocess probes no longer flash a console window.
+- The `log.jsonl` rotation cross-process race is documented as accepted
+  (annotation) instead of left silently uncertain.
+
+### Docs
+
+- config.md: the config-set field list and the example JSON catch up with the
+  1.16 fields (`predicted_ratchet`, `dashboard`); wave0-prediction's anti-noise
+  section states how the ratchet escalation relates to the static
+  `max_predicted_per_round`; overview.md states the dashboard's write
+  exception (lifecycle file only).
+- Both READMEs gain a 1.16 Highlights entry (the four forward-growth
+  mechanisms); the smoke-suite timing claim corrected from "~1s" to ~1 minute
+  (measured).
+- The pre-release review/fix documents (六维度审查报告, 修复记录,
+  README.legacy) move to `docs/history/` with point-in-time snapshot notes.
+- troubleshooting gains a row for the legacy `.autopilot/state-finished-*.json`
+  / `backlog-run1.json` archives: they are old-run leftovers, safe to delete.
+
+### Deprecated
+
+Rejected and closed proposals are now marked as such in place (anti-zombie
+verdicts instead of open-ended deferrals):
+
+- `supply_mix` payload key — rejected: the supply-mix warning plus the
+  retrospective's origin settlement already cover its information; the key was
+  never implemented.
+- Making the ratchet thresholds configurable — rejected: module constants on
+  purpose.
+- A user-gap companion lens — rejected: duplicates the deterministic scanner's
+  supply.
+- The "note lens-level zero yields in the round summary" prose rule —
+  withdrawn: no field carries it, so the rule was unenforceable.
+- Remaining seed-list / explicit-command proposals — closed: superseded by the
+  automatic seed write-back.
+
 ## 1.16.0 (2026-10-10)
 
 "Forward growth" release (1.16 direction doc, dual-subagent audited before

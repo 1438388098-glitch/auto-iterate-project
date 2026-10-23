@@ -1,6 +1,6 @@
 ---
 name: auto-iterate-project
-version: 1.16.0
+version: 1.16.1
 description: Automatically iterate any git project inside the current agent session by analyzing the repository, choosing the next high-value improvement, implementing small changes, verifying, committing, and looping until a goal is met or configurable round/time/token limits are reached. Use when the user asks for autonomous project iteration, continuous self-improvement, auto-improve, keep improving this project, full-auto development, or wants the agent to keep making and committing improvements without per-step approval. Also use for Chinese requests like 全自动迭代这个项目, 自动改进并提交这个仓库, 连续自动开发, or 自动推进项目改进. Do NOT use for one-off bugfixes, single-file edits, doc-only changes, or when the user wants step-by-step approval of each change.
 ---
 
@@ -15,7 +15,7 @@ description: Automatically iterate any git project inside the current agent sess
 5. Never idle: while `check` says continue, `mine` / begin a round / Deep Expansion immediately.
 6. Touching this skill's own scripts requires `python scripts/test_autopilot_state.py` green before you finish.
    Layered verification (1.9+): between rounds run `python scripts/test_autopilot_state.py --smoke`
-   (~1s, machine-dependent; fast classes only); the FULL suite stays mandatory on commit rounds and before stop.
+   (~1 min, machine-dependent; fast classes only); the FULL suite stays mandatory on commit rounds and before stop.
    `--jobs 4 --smoke` parallelizes it further; `--time-report` re-measures the
    slow-class list and `--time-report --update-slow` rewrites it in place.
 7. **Mining before invention**: when you do not know what to do, run `mine --apply` first; lens-scan Deep Expansion is the second wave, not the first.
@@ -60,7 +60,7 @@ If the host has no Task/Agent/explore tool, set an in-process lens mode (see Dee
 
 ## Environment
 
-- Use the `python_cmd` from `detect-agent`; if it fails, try `python3` then `py`. The helper targets Python 3.6+.
+- Use the `python_cmd` from `detect-agent`; if it fails, try `python3` then `py`. The helper targets Python 3.8+.
 - A detected `python_cmd` only proves the launcher runs, not that the project's test tooling works under it (a host's default `python` can carry a broken pytest). If checks fail with interpreter/tooling errors, probe for a working launcher (e.g. `py -3.13`) and pin it explicitly for BOTH the helper and every `check_commands`/`smoke_commands` entry — do not keep feeding a broken interpreter.
 - Translate PowerShell examples when `command_style` is `bash`.
 - git is the only external dependency.
@@ -225,7 +225,7 @@ When `action_hint: "expand"` (mine already fresh), the backlog is empty after mi
 
 0. Budget check: subagent spend is invisible to `max_tokens` (it estimates from diffs), so if the run has `max_expansion_waves` set, read `expansion_budget` and stop expanding at the cap (`expansion-record` refuses past it); with no cap, a run that expands repeatedly can outspend every configured budget while `check` reports it healthy.
 1. Pick 3-6 unused lenses from `check`'s `lenses_unused` (see `references/expansion-lenses.md`). Each subagent returns 2-5 candidates **with evidence**. Record with `expansion-record --lens ... --findings N --applied M` (proposed vs value-gated counts). Repeating the previous wave's exact set warns.
-2. Judge and ingest: one concrete user-facing sentence of value **and** evidence (file:line or probe output). Unevidenced proposals get one follow-up, then reject. `backlog-add` with explicit scores and `--evidence`. Do not reject solely for high effort. `expansion-record` is wave-granular — it cannot record that a specific lens produced zero candidates; note lens-level zero yields in the round summary so later waves do not re-pick barren lenses without a reason. A candidate that looks infeasible under the run's constraints is isolated into its OWN round (explicit `--candidate-id`) so an honest `block-round` cannot spill over into other candidates' work.
+2. Judge and ingest: one concrete user-facing sentence of value **and** evidence (file:line or probe output). Unevidenced proposals get one follow-up, then reject. `backlog-add` with explicit scores and `--evidence`. Do not reject solely for high effort. `expansion-record` is wave-granular — it cannot record that a specific lens produced zero candidates; the earlier rule of noting lens-level zero yields in the round summary is withdrawn (no field carries it, so the rule was unenforceable). A candidate that looks infeasible under the run's constraints is isolated into its OWN round (explicit `--candidate-id`) so an honest `block-round` cannot spill over into other candidates' work.
 3. Still thin → escalate search depth (not the user): Wave 2 lower the value floor temporarily; Wave 3+ read hardest paths / real user journeys / public symbols; Wave 4+ widen scope (siblings, CI, packaging, examples). Keep spawning until `min_pending_candidates` ready items or a budget stop. **Never finish with "expansion exhausted" while budgets remain** — `finish` without `--force` is refused while stop conditions are unmet and ready work exists. Declaring exhaustion requires the helper's conjunction (`mining.exhausted`): two consecutive `mine --apply` runs with zero new findings AND the last two recorded waves adding zero value-gated candidates — plus the agent-side honesty bar of ≥3 subagents and ≥3 unused lenses per dead wave, which no field records and only you can enforce. Even then the run stops only on a budget.
 4. **No-subagent fallback**: run the same lenses serially in-process (one lens per pass, `analysis-save` between passes). Do not claim "cannot expand".
 5. After goals are met, treat every thin backlog the same way.

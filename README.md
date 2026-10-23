@@ -2,7 +2,7 @@ English · [简体中文](./README.zh-CN.md)
 
 # Auto Iterate Project
 
-Version 1.16.0 — see [CHANGELOG.md](CHANGELOG.md) for release history.
+Version 1.16.1 — see [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Automatically iterate any git project inside an agent session: analyze the repository, pick the next high-value improvement, implement small changes, verify, commit, and loop until a goal is met or a configured budget (rounds / minutes / tokens / absolute deadline) runs out.
 
@@ -38,8 +38,9 @@ The skill's entry point is [SKILL.md](SKILL.md) — the agent reads it, runs `de
 - **Safety rails**: never rewrites git history, never pushes unless configured, refuses to absorb pre-existing user changes into autopilot commits, `allow_paths`/`deny_paths` whitelists, secret patterns (AWS / private keys / GitHub / Slack / Google / `sk-*` / JWT).
 - **Field-test hardened (1.12.x → 1.14.x)**: boundary-proof schedule fields, batch-flush reconciliation that names missed round products, branch-gc that reclaims finished runs, Git Bash adaptation, per-wave expansion yield stats, and a pending-handover section in the run report — every fix traced to an observed unattended-run failure. 1.14 adds a table-driven config validator with a coverage guard, backlog-ledger protections (duplicate ids, double-picks, picked-orphan self-heal), ranking-math corrections (predicted calibration, 40% cutoff, late-run valve), and an audit cadence where each overnight run's own diff is adversarially re-reviewed by fresh subagents — two of those reviews caught regressions in the run's own fixes.
 - **Branch lifecycle**: feature-mode runs reclaim dead `autopilot/*` branches — `init` prunes merged leftovers, `finish` deletes the run branch when already merged, `branch-gc` cleans up after a later merge. Unmerged work is never deleted.
-- **Deterministic helper**: all of the above runs through `scripts/autopilot_state.py` (Python 3.6+, stdlib only), covered by a lean test suite on 3.8–3.13 across Linux and Windows (`--smoke` for a ~1s, machine-dependent round-loop check).
+- **Deterministic helper**: all of the above runs through `scripts/autopilot_state.py` (Python 3.8+, stdlib only), covered by a lean test suite on 3.8–3.13 across Linux and Windows (`--smoke` for a ~1-minute, machine-dependent fast-class round-loop check).
 - **Observation dashboard (optional)**: a 127.0.0.1-only read-only web panel that opens when a run starts — an evolution tree (domain → module → file) beside a per-round card stream, with replay. The tree is seeded at init by a full project scan (state.project_map: the whole skeleton, per-module file counts) and rounds overlay activity on it; the token stat is a change-equivalent proxy, not LLM usage. Pure stdlib; the loop never depends on it (`dashboard --stop` shuts it down).
+- **Forward growth (1.16)**: four mechanisms — a deterministic new-direction supply path (the `user-gap` scanner, mine's 8th and the only one yielding `feature`-type supply from facts: documented-but-missing commands/flags and roadmap items), two visibility instruments (per-round type snapshots with a "patching, not growing" warning, plus a retrospective origin settlement by observed/expansion/predicted), one opt-in prediction ratchet (default off — a proven hit rate escalates the predicted quota 1→2→3; with it off the decision layer is unchanged), and an external field-test ledger (`field-test-record`) for unattended runs against other repos.
 
 ## Install
 
@@ -58,11 +59,11 @@ Copy (or link) the folder into your agent's skills directory — for example `~/
 ```bash
 # full suite (Windows example; use python3/python consistently elsewhere)
 py -3.13 scripts/test_autopilot_state.py
-# layered verification (1.9+): between-round fast check (~1s, machine-dependent; fast classes)
+# layered verification (1.9+): between-round fast check (~1 min, machine-dependent; fast classes)
 py -3.13 scripts/test_autopilot_state.py --smoke
 # parallel variants (full / smoke subset)
 py -3.13 scripts/test_autopilot_state.py --jobs 4
 py -3.13 scripts/test_autopilot_state.py --jobs 4 --smoke
 ```
 
-CI runs the suite on Python 3.8 and 3.13, Ubuntu and Windows. The helper targets Python 3.6+ with a stdlib-only dependency policy.
+CI runs the suite on Python 3.8 and 3.13, Ubuntu and Windows. The helper targets Python 3.8+ with a stdlib-only dependency policy.

@@ -44,7 +44,10 @@ A validated causal chain may spawn one more layer of hypotheses, at most two lay
 - Promoted seeds carry `origin: "predicted"` and a `confidence` (default 0.75) that
   discounts their score — belief is not value.
 - `max_predicted_per_round` (default 1) caps how many predicted candidates enter one
-  recommended batch; observed work wins score ties.
+  recommended batch; observed work wins score ties. With `predicted_ratchet: true`
+  (default off) this quota escalates (1→2→3) when the prediction account's hit rate
+  earns it — the ratchet only lifts this cap upward; static `null` (uncapped) and
+  static `0` (ban) stay authoritative.
 - In the late run (progress > 0.7) predicted work is cut entirely while observed
   candidates are still ready.
 - Predictions keep their own blocked/review sub-account: consecutive failures sink

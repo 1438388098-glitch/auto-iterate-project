@@ -1,9 +1,11 @@
 # Auto Iterate Project
 
-> Historical archive (1.3.3). The repository now carries a root [README.md](../README.md)
+> Historical archive (1.3.3), moved to `docs/history/` as a point-in-time
+> snapshot on 2026-10-23; the content below is frozen and no longer updated.
+> The repository now carries a root [README.md](../../README.md)
 > as its GitHub face (owner decision 2026-09-26); the agent-facing overview
-> still lives at [references/overview.md](../references/overview.md) and the
-> operating contract at [SKILL.md](../SKILL.md).
+> still lives at [references/overview.md](../../references/overview.md) and the
+> operating contract at [SKILL.md](../../SKILL.md).
 
 Version 1.3.3 — see [CHANGELOG.md](../CHANGELOG.md) for release history.
 
