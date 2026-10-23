@@ -71,6 +71,12 @@ change.
 - Windows subprocess probes no longer flash a console window.
 - The `log.jsonl` rotation cross-process race is documented as accepted
   (annotation) instead of left silently uncertain.
+- **`state.py` stays one module by decision** (header note + section banners
+  instead of a split): the review proposed extracting branch management and
+  reporting, but every seam is a cycle — `ensure_branch` persists through
+  `save_state`, and the report builders consume the scoring layer. Splitting
+  would reintroduce exactly the lazy reverse import removed from miner→cli in
+  this release. Revisit only together with a `scoring.py` extraction.
 
 ### Docs
 

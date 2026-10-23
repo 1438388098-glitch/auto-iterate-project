@@ -1,4 +1,18 @@
-"""State, backlog, branch, stop-condition, scoring, and report logic."""
+"""State, backlog, branch, stop-condition, scoring, and report logic.
+
+Deliberately one module: the domains below are separated by section banners
+instead of files. Splitting was evaluated (1.16.1 six-dimension review) and
+rejected because every natural seam is a cycle: ``ensure_branch`` persist
+through ``save_state``, and the report builders consume the scoring layer
+(compute_type_stats / rank_candidates / progress_from_state). Extracting
+either would require either a lazy reverse import — the exact layering
+inversion removed from miner->cli in 1.16.1 — or moving the whole 640-line
+scoring block first. Section banners give the navigation benefit at zero
+dependency risk; revisit only together with a scoring.py extraction.
+
+Sections: persistence | selection & quotas | goals & stop conditions |
+scoring & ranking | branch management | analysis & directive caches | reports.
+"""
 
 import math
 import os
@@ -34,6 +48,11 @@ def table_cell(text):
         return text
     cleaned = text.replace("|", "\\|")
     return re.sub(r"[\r\n\t]+", " ", cleaned).strip()
+
+
+# === Persistence: state.json / backlog.json =================================
+# Atomic saves, single-generation .bak, schema migration, candidate id minting,
+# bounded history. Only this section touches the ledger files.
 
 
 def default_state(repo, goals=None, config_fingerprint=None):
@@ -474,6 +493,11 @@ def round_candidate_ids(current):
 SEED_STATUSES = ("open", "promoted", "verified", "refuted", "rejected")
 
 
+# === Selection & quotas =====================================================
+# Which ready candidates may enter one recommended batch (origin quotas,
+# saturation, the predicted ratchet). Pure functions over state + config.
+
+
 def effective_saturation_threshold(cfg):
     """type_saturation_threshold 落地值。validate_config 容忍显式 null（int_range
     行的 null 跳过语义），但 null 顺着 cfg.get(key, 2) 流进来时默认值不生效，
@@ -787,6 +811,11 @@ def resolve_seed(st, seed_id, status, notes=None, candidate_id=None):
     return seed
 
 
+# === Branch management ======================================================
+# Feature-branch creation/checkout and merged-branch gc. Persists through
+# save_state above, which is why this lives here rather than in its own module.
+
+
 def _assert_safe_ref_name(name, what="branch"):
     """Reject ref names git would parse as options or path traversal."""
     if not name or not isinstance(name, str):
@@ -958,6 +987,10 @@ def prune_merged_autopilot_branches(repo, base=None, keep=None, dry_run=False):
 _GOAL_CONNECTORS = ("并且", "以及", "同时", "另外", "还有")
 
 
+# === Goals & stop conditions ================================================
+# Goal parsing, the stop-reason ladder, and blocked-streak accounting.
+
+
 def split_goals(text):
     """Split a natural-language request into concrete goals by sentence and comma
     delimiters, stripping leading connectors like 以及/并且. A dot between two
@@ -1086,6 +1119,12 @@ def unverified_goals(state, cfg):
         if latest is not None and latest.get("unverified"):
             result.append(goal)
     return result
+
+
+# === Scoring & ranking ======================================================
+# Candidate scoring (classic / expected), type stats, the predicted account,
+# and rank_candidates. The report builders below consume this layer — which is
+# why a reporting.py split would be circular without a scoring.py extraction.
 
 
 def _candidate_score(candidate):
@@ -1717,6 +1756,10 @@ def rank_candidates(backlog, cfg, progress=None, completed_goals=None):
     return entries
 
 
+# === Analysis & directive caches ============================================
+# analysis.json (HEAD+mtime invalidated) and directives.json.
+
+
 def analysis_path_for(repo):
     return repo / io.AUTOPILOT_DIR / io.ANALYSIS_FILENAME
 
@@ -1824,6 +1867,12 @@ def analysis_commits_behind(repo, analysis=None):
         return int(result.stdout.strip())
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+# === Reports ================================================================
+# Markdown run report, retrospective, and the every-10-rounds phase report.
+# Read-only: they never write the ledger.
+# ---------------------------------------------------------------------------
 
 
 def _next_improvement_entry(ranked):
