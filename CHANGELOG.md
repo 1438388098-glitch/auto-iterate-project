@@ -47,6 +47,18 @@ change.
   so).
 - Corrupt state/backlog errors now suggest restoring the kept `.bak`
   generation first, before reaching for re-init.
+- **Test guards for the hardening above** (+32 cases, 377 → 409): `save_json`
+  fault injection on the one atomic-write primitive every state file depends
+  on; codegen-free schema backfill golden (drop fields → load → persisted,
+  user data kept); the two previously undispatching CLI entries
+  (`dashboard`/`detect-agent`); per-scanner miner boundaries (limit truncation,
+  undecodable files, syntax line, dead export); `ConfigDocsTests` cross-checking
+  `default_config` keys and the argparse-registered flags against
+  `references/config.md` (the drift that kept recurring by hand); `SurfaceTests`
+  pinning `CLI_SURFACE` to the live parser and banning a miner→cli import;
+  locks for the soft push timeout, failed-kill record retention, foreign-host
+  refusal, hostname liveness, and the unclosed-round reconciliation (including
+  the two refusal cases).
 
 ### Changed
 

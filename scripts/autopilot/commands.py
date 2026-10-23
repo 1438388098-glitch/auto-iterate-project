@@ -909,7 +909,7 @@ def _heal_unclosed_round(repo, st):
     )
     io.append_log(
         repo, "begin-round", "reconciled",
-        round=current.get("round"), status=status,
+        round=current.get("round"), round_status=status,
         reason="round candidates already terminal while the round stayed open; close replayed",
         candidate_ids=round_ids,
     )

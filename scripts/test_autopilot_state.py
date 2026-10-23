@@ -6095,6 +6095,454 @@ class ProjectFrameworkSnapshotTests(AutopilotTestBase):
         self.assertEqual(snap["growth"]["domains"][0]["modules"][0]["total_files"], 13)
 
 
+class SaveJsonAtomicTests(unittest.TestCase):
+    """1.16.1 六维扫描 P0：io.save_json 是 state/backlog/config 的唯一落盘
+    原语，此前零故障注入——rename 失败时 tmp 是否清理、原文件是否完好、
+    NaN 是否 fail-closed，全部无守卫。写坏即全停，这是唯一真源。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="autopilot-savejson-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.path = self.tmp / "state.json"
+
+    def test_replace_failure_keeps_original_and_cleans_tmp(self):
+        ap_io.save_json(self.path, {"round": 1})
+        before = self.path.read_text(encoding="utf-8")
+        with mock.patch.object(ap_io.os, "replace", side_effect=OSError("injected")):
+            with self.assertRaises(OSError):
+                ap_io.save_json(self.path, {"round": 2})
+        self.assertEqual(self.path.read_text(encoding="utf-8"), before)
+        leftovers = [p.name for p in self.tmp.iterdir() if p.name.startswith(".tmp-")]
+        self.assertEqual(leftovers, [], "failed atomic write left a temp file behind")
+
+    def test_nan_payload_fails_closed_without_writing(self):
+        with self.assertRaises(ValueError):
+            ap_io.save_json(self.path, {"confidence": float("nan")})
+        self.assertFalse(self.path.exists(), "fail-closed must not publish a partial file")
+
+    def test_success_round_trips_unicode_payload(self):
+        ap_io.save_json(self.path, {"title": "轮次", "n": 2})
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")),
+                         {"title": "轮次", "n": 2})
+
+
+class SchemaBackfillTests(RepoTest):
+    """migrate_state 每次版本升级都走，但此前只有 null/未来 schema 的拒绝
+    测试，缺「删字段→load→回填→持久化、用户数据不丢」的金样。"""
+
+    _BACKFILLED = ("billed_text", "billed_binary", "field_test_runs",
+                   "goal_seeds", "expansion_waves", "round_seq", "run_id")
+
+    def test_missing_fields_are_backfilled_persisted_and_user_data_kept(self):
+        self.run_state("init")
+        path = self.repo / ".autopilot" / "state.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for key in self._BACKFILLED:
+            data.pop(key, None)
+        data["operator_note"] = "keep me"
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        result = self.run_state("read")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        reloaded = json.loads(path.read_text(encoding="utf-8"))
+        for key in self._BACKFILLED:
+            self.assertIn(key, reloaded, "migrate_state did not persist {!r}".format(key))
+        self.assertEqual(reloaded["operator_note"], "keep me")
+        self.assertEqual(reloaded["billed_text"], 0)
+        self.assertEqual(reloaded["field_test_runs"], [])
+
+
+class CliEntryPointTests(RepoTest):
+    """六维扫描 P1：38 个子命令中 dashboard 与 detect-agent 两个入口零派发
+    ——参数解析与退出码从未经 build_parser 触达（函数体测试算不上入口）。"""
+
+    def test_dashboard_stop_without_record_exits_nonzero(self):
+        self.run_state("init")
+        result = self.run_state("dashboard", "--stop")
+        # stop_server: 无记录→False→cmd 以 2 退出（既有契约）。
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
+    def test_detect_agent_entry_emits_json_payload(self):
+        result = self.run_state("detect-agent")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertIn(payload["agent"],
+                      ("opencode", "claude-code", "codex", "generic"))
+        self.assertIn("adaptation", payload)
+
+
+class MinerScannerTests(unittest.TestCase):
+    """六维扫描 P1：单扫描器只有一条 scanner_basics 兜底。四条边界契约：
+    markers 的 limit 截断与不可读文件容错、syntax 的语法错误定位、
+    test-gap 的「无测试」单条高价值、dead-export 的未引用符号。"""
+
+    def setUp(self):
+        from autopilot import miner as _miner
+        self.miner = _miner
+        self.tmp = Path(tempfile.mkdtemp(prefix="autopilot-miner-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.pkg = self.tmp / "pkg"
+        self.pkg.mkdir()
+
+    def test_scan_markers_respects_limit_and_skips_test_paths(self):
+        for name in ("a.py", "b.py", "c.py"):
+            (self.pkg / name).write_text("# TODO: fix {}\nx = 1\n".format(name), encoding="utf-8")
+        (self.pkg / "test_ignored.py").write_text("# TODO: fixture only\n", encoding="utf-8")
+        findings = self.miner.scan_markers(self.tmp, limit=2)
+        self.assertEqual(len(findings), 2)
+        for finding in findings:
+            self.assertEqual(finding["kind"], "markers")
+            self.assertNotIn("test_ignored", finding["file"] or "")
+
+    def test_scan_markers_survives_undecodable_file(self):
+        (self.pkg / "bad.py").write_bytes(b"\xff\xfe# TODO: crushed bytes\n")
+        (self.pkg / "ok.py").write_text("# TODO: real\n", encoding="utf-8")
+        findings = self.miner.scan_markers(self.tmp, limit=10)
+        # 坏编码文件被 errors="replace" 容忍，真实 marker 仍在
+        self.assertTrue(any("ok.py" in (f["file"] or "") for f in findings))
+
+    def test_scan_syntax_flags_broken_python_with_line(self):
+        (self.pkg / "broken.py").write_text("def f(:\n    pass\n", encoding="utf-8")
+        findings = self.miner.scan_syntax(self.tmp, limit=5)
+        broken = [f for f in findings if (f["file"] or "").endswith("broken.py")]
+        self.assertEqual(len(broken), 1)
+        self.assertEqual(broken[0]["kind"], "syntax")
+        self.assertIn("broken.py", broken[0]["evidence"])
+
+    def test_scan_test_gap_reports_single_high_value_finding_without_tests(self):
+        (self.pkg / "mod.py").write_text("def public_api():\n    return 1\n", encoding="utf-8")
+        findings = self.miner.scan_test_gap(self.tmp, limit=5)
+        self.assertEqual(len(findings), 1)
+        self.assertIn("test suite", findings[0]["title"].lower())
+        self.assertEqual(findings[0]["value"], 5)
+
+    def test_scan_dead_export_flags_unreferenced_symbol(self):
+        (self.pkg / "mod.py").write_text(
+            "def lonely_helper():\n    return 1\n\n\ndef used_helper():\n    return 2\n\n"
+            "used_helper()\n", encoding="utf-8")
+        findings = self.miner.scan_dead_export(self.tmp, limit=10)
+        names = [f["title"] for f in findings]
+        self.assertTrue(any("lonely_helper" in title for title in names), names)
+        self.assertFalse(any("used_helper" in title for title in names), names)
+
+
+class ConfigDocsTests(unittest.TestCase):
+    """漂移的结构性根因：config.py 自称 config.md 是镜像，但镜像没有任何
+    机器校验——三次漂移提交全落在无测试的面。两条守卫都从 live 真源提取：
+    ①default_config 的键↔config.md 小节；②build_parser 注册的旗标↔清单文本。"""
+
+    # repo 不是可配置字段（它是每条命令的 --repo 参数），文档按惯例不单列。
+    DOC_EXEMPT_FIELDS = {"repo"}
+
+    def _config_md(self):
+        return (SCRIPT.parent.parent / "references" / "config.md").read_text(encoding="utf-8")
+
+    def test_every_default_config_field_has_a_section(self):
+        text = self._config_md()
+        documented = set()
+        for heading in re.findall(r"(?m)^### (.+)$", text):
+            # 合并小节：### allow_paths / deny_paths
+            for part in heading.split("/"):
+                documented.add(part.strip())
+        fields = [
+            key for key in config_module.default_config(Path("."))
+            if key not in self.DOC_EXEMPT_FIELDS
+        ]
+        missing = sorted(key for key in fields if key not in documented)
+        self.assertEqual(missing, [], "config.md is missing sections for: {}".format(missing))
+
+    def test_init_flags_cover_every_mirrored_config_field(self):
+        from autopilot import surface as ap_surface
+        init_flags = set(ap_surface.surface_from_parser(build_parser())["init"])
+        line = next(
+            (ln for ln in self._config_md().splitlines() if ln.startswith("- `init`")), None)
+        self.assertIsNotNone(line, "config.md init entry line not found")
+        missing = []
+        for key in config_module.default_config(Path(".")):
+            if key in self.DOC_EXEMPT_FIELDS:
+                continue
+            flag = "--" + key.replace("_", "-")
+            if flag in init_flags and flag not in line:
+                missing.append(flag)
+        self.assertEqual(missing, [], "config.md init flag list is missing: {}".format(missing))
+
+    def test_config_set_flags_are_documented(self):
+        from autopilot import surface as ap_surface
+        set_flags = set(ap_surface.surface_from_parser(build_parser())["config-set"])
+        text = self._config_md()
+        missing = []
+        for key in config_module.default_config(Path(".")):
+            if key in self.DOC_EXEMPT_FIELDS:
+                continue
+            flag = "--" + key.replace("_", "-")
+            if flag in set_flags and flag not in text:
+                missing.append(flag)
+        self.assertEqual(missing, [], "config.md never mentions config-set flags: {}".format(missing))
+
+
+class SurfaceTests(unittest.TestCase):
+    """surface.py 是 miner→cli 分层倒置的替代物：纯数据表 + live parser
+    反提取。两条守卫：表与真实 parser 全等（防漂移），miner 不重新引入
+    反向 import（防分层倒置复发）。"""
+
+    def test_surface_table_equals_live_parser(self):
+        from autopilot import surface as ap_surface
+        self.assertEqual(
+            ap_surface.CLI_SURFACE,
+            ap_surface.surface_from_parser(build_parser()),
+            "CLI_SURFACE drifted from build_parser(); regenerate it from "
+            "surface_from_parser(cli.build_parser())",
+        )
+
+    def test_miner_does_not_import_cli(self):
+        text = (SCRIPT.parent / "autopilot" / "miner.py").read_text(encoding="utf-8")
+        self.assertNotIn("import cli", text)
+        self.assertNotIn("from .cli", text)
+
+
+class RunGitSoftTimeoutTests(RepoTest):
+    """1.16.1：push 超时从硬杀 exit 2 改为与 rc!=0 一致的 WARN 软降级——
+    慢网络不得把已提交完成的轮判死。默认超时语义保持硬退出（卡死的 git
+    必须大声停住循环）。"""
+
+    def test_soft_timeout_returns_none_with_warn(self):
+        stderr = StringIO()
+        with mock.patch.object(ap_io.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=120)):
+            with redirect_stderr(stderr):
+                result = ap_io.run_git(self.repo, "status", soft_timeout=True)
+        self.assertIsNone(result)
+        self.assertIn("[WARN]", stderr.getvalue())
+        self.assertIn("status", stderr.getvalue())
+        self.assertNotIn("[ERROR]", stderr.getvalue())
+
+    def test_default_timeout_still_exits_two(self):
+        with mock.patch.object(ap_io.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired(cmd=["git"], timeout=120)):
+            with redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    ap_io.run_git(self.repo, "status")
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_git_push_timeout_degrades_to_message(self):
+        self.git("remote", "add", "origin", "https://example.invalid/repo.git")
+        real = ap_io.run_git
+
+        def fake(repo, *args, **kwargs):
+            if args and args[0] == "push":
+                self.assertTrue(kwargs.get("soft_timeout"),
+                                "git_push must request the soft timeout")
+                return None
+            return real(repo, *args, **kwargs)
+
+        with mock.patch.object(ap_io, "run_git", side_effect=fake):
+            stdout, error = ap_io.git_push(self.repo)
+        self.assertIsNone(stdout)
+        self.assertIn("timed out", error)
+
+    def test_run_git_env_pins_locale_and_prompt(self):
+        captured = {}
+
+        def fake(cmd, **kwargs):
+            captured.update(kwargs)
+            return RunResult(0, "", "")
+
+        with mock.patch.object(ap_io.subprocess, "run", side_effect=fake):
+            ap_io.run_git(self.repo, "status")
+        self.assertEqual(captured["env"]["LC_ALL"], "C")
+        self.assertEqual(captured["env"]["GIT_TERMINAL_PROMPT"], "0")
+        self.assertIn("creationflags", captured)
+
+
+class NoWindowFlagsTests(unittest.TestCase):
+    """Windows 探针子进程不得闪控制台窗（GUI agent 宿主下纯观感但刺眼）。"""
+
+    def test_posix_returns_zero(self):
+        with mock.patch.object(ap_io.os, "name", "posix"):
+            self.assertEqual(ap_io.no_window_flags(), 0)
+
+    def test_windows_returns_create_no_window(self):
+        with mock.patch.object(ap_io.os, "name", "nt"):
+            self.assertEqual(
+                ap_io.no_window_flags(),
+                getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+
+class DashboardStopTests(RepoTest):
+    """1.16.1：杀失败不得删注册记录（否则活服务器成无记录孤儿，--stop
+    永远打不到，ensure 还会再 spawn 第二个）；跨主机记录拒杀（pid 号
+    跨机无意义，taskkill 可能命中无关本地进程）。"""
+
+    def _write_info(self, **info):
+        from autopilot import dashboard as ap_dash
+        payload = {"pid": os.getpid(), "port": 0, "started_at": ap_io.now_iso(),
+                   "opened": False}
+        payload.update(info)
+        ap_dash.write_info(self.repo, payload)
+        return ap_dash
+
+    def _live_listener(self):
+        import socket
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        self.addCleanup(sock.close)
+        return sock.getsockname()[1]
+
+    def test_failed_kill_keeps_record_and_audits_warn(self):
+        port = self._live_listener()
+        ap_dash = self._write_info(port=port)
+        with mock.patch.object(ap_dash, "_kill_server_pid", return_value=False):
+            with redirect_stderr(StringIO()):
+                stopped = ap_dash.stop_server(self.repo)
+        self.assertFalse(stopped)
+        self.assertIsNotNone(ap_dash.read_info(self.repo), "failed kill must keep the record")
+        log = self.repo / ".autopilot" / "log.jsonl"
+        self.assertIn("stop_server kill failed", log.read_text(encoding="utf-8"))
+
+    def test_successful_kill_removes_record(self):
+        port = self._live_listener()
+        ap_dash = self._write_info(port=port)
+        with mock.patch.object(ap_dash, "_kill_server_pid", return_value=True):
+            self.assertTrue(ap_dash.stop_server(self.repo))
+        self.assertIsNone(ap_dash.read_info(self.repo))
+
+    def test_foreign_host_record_is_never_killed(self):
+        ap_dash = self._write_info(port=1, hostname="some-other-host")
+        with mock.patch.object(ap_dash, "_kill_server_pid") as killer:
+            with redirect_stderr(StringIO()) as stderr:
+                stopped = ap_dash.stop_server(self.repo)
+        self.assertFalse(stopped)
+        self.assertFalse(killer.called, "must not kill a pid recorded by another host")
+        self.assertIsNotNone(ap_dash.read_info(self.repo))
+        self.assertIn("some-other-host", stderr.getvalue())
+
+
+class DashboardHostnameTests(RepoTest):
+    """dashboard.json 补 hostname：服务端写入，读取侧对异机记录判活
+    （本机 pid 探活对异机 pid 号无意义），旧记录无字段仍按本机信任。"""
+
+    def test_start_in_thread_records_hostname_and_cleans_up(self):
+        import platform
+        from autopilot import dashboard as ap_dash
+        server, _port = ap_dash.start_in_thread(self.repo)
+        try:
+            info = ap_dash.read_info(self.repo)
+            self.assertIn("hostname", info)
+            self.assertEqual(info["hostname"], platform.node())
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_foreign_host_record_counts_as_alive(self):
+        from autopilot import dashboard as ap_dash
+        ap_dash.write_info(self.repo, {"pid": 999999, "port": 1,
+                                       "hostname": "some-other-host"})
+        self.assertTrue(ap_dash.info_alive(self.repo))
+
+    def test_legacy_record_without_hostname_stays_local(self):
+        from autopilot import dashboard as ap_dash
+        # 不存在的本地 pid：无 hostname 的旧记录仍走本机探活→判死。
+        ap_dash.write_info(self.repo, {"pid": 999999, "port": 1})
+        self.assertFalse(ap_dash.info_alive(self.repo))
+
+
+class HealUnclosedRoundTests(RepoTest):
+    """1.16.1：_close_round 双写窗口（backlog 先行/state 殿后）崩溃后，
+    轮未关而候选已终态。begin-round 必须按 _close_round 的记账语义补关
+    该轮，绝不回退候选（cancel-round 会把已计费工作打回 pending），绝不
+    二次计费（水位线 max(existing,current)）。"""
+
+    def _open_round_then_crash_close(self, status="completed"):
+        self.run_state("init")
+        added = self.run_state("backlog-add", "--title", "T", "--reason", "r",
+                               "--value", "4", "--effort", "2")
+        self.assertEqual(added.returncode, 0, added.stderr)
+        cid = added.stdout.strip().splitlines()[-1]
+        opened = self.run_state("begin-round", "--title", "r1", "--reason", "x",
+                                "--candidate-id", cid)
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        path = self.repo / ".autopilot" / "backlog.json"
+        backlog = json.loads(path.read_text(encoding="utf-8"))
+        for candidate in backlog["candidates"]:
+            if candidate["id"] == cid:
+                candidate["status"] = status
+        path.write_text(json.dumps(backlog, indent=2) + "\n", encoding="utf-8")
+        return cid
+
+    def test_begin_round_heals_terminal_candidate_under_open_round(self):
+        cid = self._open_round_then_crash_close("completed")
+        result = self.run_state("begin-round", "--title", "r2", "--reason", "y")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        state = self.read_json("state.json")
+        self.assertEqual(state["completed_rounds"], 1)
+        self.assertEqual(state["current_round"]["round"], 2)
+        backlog = self.read_json("backlog.json")
+        candidate = next(c for c in backlog["candidates"] if c["id"] == cid)
+        self.assertEqual(candidate["status"], "completed", "healing must not roll back work")
+        reconciled = [h for h in state["history"] if h.get("reconciled_after_crash")]
+        self.assertEqual(len(reconciled), 1)
+        self.assertEqual(reconciled[0]["round"], 1)
+        self.assertEqual(state["billed_text"], 0, "no work happened: nothing to bill")
+
+    def test_round_with_live_candidate_still_refuses(self):
+        self.run_state("init")
+        added = self.run_state("backlog-add", "--title", "T", "--reason", "r",
+                               "--value", "4", "--effort", "2")
+        cid = added.stdout.strip().splitlines()[-1]
+        self.run_state("begin-round", "--title", "r1", "--reason", "x", "--candidate-id", cid)
+        result = self.run_state("begin-round", "--title", "r2", "--reason", "y")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("already open", result.stdout + result.stderr)
+        self.assertEqual(self.read_json("state.json")["completed_rounds"], 0)
+
+    def test_dry_run_never_heals(self):
+        self._open_round_then_crash_close("completed")
+        result = self.run_state("begin-round", "--title", "r2", "--reason", "y", "--dry-run")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.read_json("state.json")["completed_rounds"], 0)
+
+
+class CorruptionMessageTests(RepoTest):
+    """损坏提示必须先指向 .bak 恢复：save 侧精心维护单代备份，load 侧
+    却只说「删除后重新 init」，用户照做即丢整个 run 历史。"""
+
+    def test_state_corruption_points_at_backup(self):
+        self.run_state("init")
+        (self.repo / ".autopilot" / "state.json").write_text("null\n", encoding="utf-8")
+        result = self.run_state("read")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("state.json.bak", result.stderr)
+
+    def test_backlog_corruption_points_at_backup(self):
+        self.run_state("init")
+        self.run_state("backlog-add", "--title", "T", "--reason", "r",
+                       "--value", "4", "--effort", "2")
+        path = self.repo / ".autopilot" / "backlog.json"
+        backlog = json.loads(path.read_text(encoding="utf-8"))
+        backlog["candidates"].append(dict(backlog["candidates"][0]))
+        path.write_text(json.dumps(backlog), encoding="utf-8")
+        result = self.run_state("check", "--brief")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("backlog.json.bak", result.stderr)
+        self.assertIn("Invalid .autopilot/backlog.json", result.stderr)
+
+
+class CheckViewPublicNamesTests(unittest.TestCase):
+    """check_view 的三个函数被 commands 正式消费——私有名下划线是误标；
+    backlog_watch 因测试锚定保留一行别名。"""
+
+    def test_public_names_are_importable(self):
+        from autopilot import check_view
+        self.assertTrue(callable(check_view.check_text))
+        self.assertTrue(callable(check_view.ready_valuable_count))
+        self.assertTrue(callable(check_view.backlog_watch))
+
+    def test_legacy_alias_still_resolves(self):
+        from autopilot import check_view
+        self.assertIs(check_view._backlog_watch, check_view.backlog_watch)
+
+
 class SuiteIntegrityTests(unittest.TestCase):
     """Meta-guard: discovery must collect every test method defined in this
     file. Two classes once shared the name ImportUnitTests and the second
@@ -6319,30 +6767,40 @@ SLOW_TEST_CLASSES = [
     "BacklogRankTests",
     "BatchCommitTests",
     "BatchContractTests",
+    "BatchVisibilityTests",
     "BeginRoundStopTests",
     "BranchGcTests",
     "BranchTests",
     "BudgetAccountingTests",
     "ConfigSetTests",
     "ContractTests",
+    "CorruptionMessageTests",
     "DashboardContractTests",
     "DirectiveTests",
+    "EstimateTokensUnitTests",
     "ExpansionWaveTests",
     "FailurePathTests",
     "FeatureTests",
+    "FieldTestLedgerTests",
     "FinishGateTests",
+    "HealUnclosedRoundTests",
     "InitTests",
+    "LedgerGuardTests",
     "LifecycleStateFixTests",
     "MiningAndFinishGateTests",
+    "NextImprovementSectionTests",
     "OptimizationTests",
     "PredictedHardeningTests",
-    "ProjectFrameworkSnapshotTests",
+    "PredictedRatchetTests",
     "ProjectFrameworkTests",
     "RobustnessTests",
     "RoundFlowTests",
     "RoundPrepTests",
+    "SaturationThresholdTests",
     "SecretScanTests",
     "SecurityFixRegressionTests",
+    "SupplyMixTests",
+    "TypeStatsDriftTests",
 ]
 
 
