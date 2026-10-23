@@ -1,6 +1,5 @@
 """State, backlog, branch, stop-condition, scoring, and report logic."""
 
-import json
 import math
 import os
 import re
@@ -157,7 +156,10 @@ def _state_type_error(path, message):
     except OSError:
         pass
     print(
-        "[ERROR] Invalid .autopilot/state.json: {}. Fix or delete it and run init again.".format(message),
+        "[ERROR] Invalid .autopilot/state.json: {}. Restore the last good copy "
+        "first if one exists (`copy state.json.bak state.json` or `cp "
+        "state.json.bak state.json`, run inside .autopilot/); if there is no "
+        "backup, delete it and run init again.".format(message),
         file=sys.stderr,
     )
     raise SystemExit(2)
@@ -230,7 +232,10 @@ def load_state(repo):
         detail = "null" if state is None else "a JSON {}".format(type(state).__name__)
         print(
             "[ERROR] .autopilot/state.json exists but is not a valid JSON object ({}). "
-            "Fix or delete it and run init again.".format(detail),
+            "Restore the last good copy first if one exists (`copy state.json.bak "
+            "state.json` or `cp state.json.bak state.json`, run inside "
+            ".autopilot/); if there is no backup, delete it and run init "
+            "again.".format(detail),
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -343,7 +348,10 @@ def _validate_backlog(repo, backlog):
         except OSError:
             pass
         print(
-            "[ERROR] Invalid .autopilot/backlog.json: {}. Fix or delete it and run init again.".format(message),
+            "[ERROR] Invalid .autopilot/backlog.json: {}. Restore the last good "
+            "copy first if one exists (`copy backlog.json.bak backlog.json` or "
+            "`cp backlog.json.bak backlog.json`, run inside .autopilot/); if "
+            "there is no backup, delete it and run init again.".format(message),
             file=sys.stderr,
         )
         raise SystemExit(2)

@@ -13,7 +13,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from . import io
+from . import io, surface
 
 # Directories never walked while mining a target repo.
 SKIP_DIRS = {
@@ -630,27 +630,14 @@ def _claimed_cli_usage(text):
 
 
 def _real_cli_surface():
-    """真实命令面。懒加载：cli 在模块层 import miner，反向 import 必须
-    延迟到扫描时。返回 (commands, {command: set(option strings)})；
-    argparse 不可用（理论路径）时返回空面，扫描器静默降级。"""
-    try:
-        import argparse
-        from . import cli as cli_module
-        parser = cli_module.build_parser()
-        commands = set()
-        flags = {}
-        for action in parser._actions:
-            if not isinstance(action, argparse._SubParsersAction):
-                continue
-            for name, sub in (getattr(action, "choices", None) or {}).items():
-                commands.add(str(name))
-                opts = set()
-                for sub_action in getattr(sub, "_actions", []):
-                    opts.update(sub_action.option_strings or [])
-                flags[str(name)] = opts
-        return commands, flags
-    except Exception:
-        return set(), {}
+    """真实命令面。数据来自 surface 静态表（零内部依赖叶子模块）：cli 在
+    模块层 import miner，反向 import 曾被迫懒加载到扫描时，且任何失败都
+    静默降级成空面——user-gap 探针 A 整体哑掉而无人知晓。表与真实 parser
+    的对账由 surface.surface_from_parser 支撑（防漂移测试侧）。
+    返回 (commands, {command: set(option strings)})。"""
+    commands = set(surface.CLI_SURFACE)
+    flag_surface = {name: set(opts) for name, opts in surface.CLI_SURFACE.items()}
+    return commands, flag_surface
 
 
 def _roadmap_findings(text, rel, limit):

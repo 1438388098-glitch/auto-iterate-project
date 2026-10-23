@@ -91,7 +91,7 @@ def brief_rank_entry(entry):
     return {key: entry[key] for key in keep if key in entry}
 
 
-def _backlog_watch(backlog, cfg):
+def backlog_watch(backlog, cfg):
     """Summarize pending backlog health for check. Empty/thin/unready backlog is an
     expansion trigger, never an automatic stop."""
     candidates = backlog.get("candidates") or []
@@ -117,7 +117,12 @@ def _backlog_watch(backlog, cfg):
     }
 
 
-def _ready_valuable_count(backlog, floor):
+# 测试锚定旧名（test_backlog_watch_pure_contract 以 check_view._backlog_watch
+# 调用）：保留一行别名，新代码一律用 backlog_watch。
+_backlog_watch = backlog_watch
+
+
+def ready_valuable_count(backlog, floor):
     """Pending candidates that are dependency-ready and at or above the value
     floor (``floor: null`` disables the filter). Shared by the finish gate,
     check's unverified-goal warning, and begin-round's goals-met refusal —
@@ -133,7 +138,7 @@ def _ready_valuable_count(backlog, floor):
     return count
 
 
-def _check_text(cfg, zh_text, en_text):
+def check_text(cfg, zh_text, en_text):
     """check guidance follows the report language (report_lang) so zh runs read
     zh advice; anything non-zh falls back to en."""
     return zh_text if (cfg.get("report_lang") or "zh") == "zh" else en_text
@@ -190,7 +195,7 @@ def build_check_payload(repo, full=False):
     if cfg.get("branch_mode") == "feature" and st.get("branch") and not st.get("finished_at"):
         expected = st["branch"]
         if head_branch == "HEAD":
-            warnings.append(_check_text(
+            warnings.append(check_text(
                 cfg,
                 "HEAD 处于 detached 状态，而本轮运行分支是 `{b}`；commit/begin-round/complete-round "
                 "将被拒绝（提交会悬空）。运行 ensure-branch 或 `git checkout {b}` 恢复。".format(b=expected),
@@ -199,7 +204,7 @@ def build_check_payload(repo, full=False):
                 "`git checkout {b}` to recover.".format(b=expected),
             ))
         elif head_branch != expected:
-            warnings.append(_check_text(
+            warnings.append(check_text(
                 cfg,
                 "分支漂移：当前在 `{c}`，而本轮运行分支是 `{b}`；commit/begin-round/complete-round 将被拒绝，"
                 "防止把运行提交落到（并随 push 发布）错误分支。运行 ensure-branch 或 `git checkout {b}` 恢复。".format(
@@ -267,14 +272,14 @@ def build_check_payload(repo, full=False):
     ):
         warnings.append("expand_after_goals is true but no other stop condition is configured; the expansion phase has no automatic stopping point.")
     if cfg.get("review_threshold") is not None:
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "review_threshold 已配置；complete-round 将要求 --review-score >= {}。".format(cfg["review_threshold"]),
             "review_threshold is set; complete-round will require --review-score >= {}.".format(cfg["review_threshold"]),
         ))
 
     if not cfg.get("scan_secrets", True):
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "secret 扫描已关闭（scan_secrets: false）：提交时不会拦截疑似密钥，请确认这是有意配置。",
             "Secret scanning is disabled (scan_secrets: false); secret-like content will not be "
@@ -289,7 +294,7 @@ def build_check_payload(repo, full=False):
     blocked_streak = state.count_consecutive_blocked(st)
     max_blocked = cfg.get("max_blocked_in_a_row")
     if max_blocked is not None and 1 <= blocked_streak < max_blocked:
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "受阻连击 blocked streak {}/{}：再有一次受阻即停止 run；质量未达标的一轮可用 complete-round "
             "--below-threshold 以完成态收口".format(blocked_streak, max_blocked),
@@ -304,7 +309,7 @@ def build_check_payload(repo, full=False):
         and st.get("completed_rounds", 0) >= 3
         and all((entry.get("review_n") or 0) == 0 for entry in (st.get("type_stats") or {}).values())
     ):
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "价值校准未激活，候选 value 自评未经验证；每轮 complete-round 传 --review-score",
             "Value calibration is inactive: candidate value self-scores are unverified; pass "
@@ -312,7 +317,7 @@ def build_check_payload(repo, full=False):
         ))
 
     backlog = state.load_backlog(repo)
-    backlog_watch = _backlog_watch(backlog, cfg)
+    watch = backlog_watch(backlog, cfg)
     # type_stats 快照漂移检测（candidate-450 历史病灶）：check 是每轮必看的
     # 状态面，漂移在此曝光；落盘自愈在 begin-round（check 保持只读契约）。
     # 键恒存在（同步时 {}），消费方的键存在性检查不会在两个版本间翻转。
@@ -321,7 +326,7 @@ def build_check_payload(repo, full=False):
         detail = ", ".join(
             "{}(completed {:+d}, blocked {:+d})".format(candidate_type, d["completed"], d["blocked"])
             for candidate_type, d in sorted(type_stats_drift.items()))
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "type_stats 快照与 backlog 完成账本漂移：{}；下轮 begin-round 自动重算校准，"
             "也可 backlog-update 立即刷新".format(detail),
@@ -337,9 +342,9 @@ def build_check_payload(repo, full=False):
     if (
         len(st.get("history") or []) >= SUPPLY_GAP_ROUNDS
         and not _recent_rounds_completed_feature(st, backlog)
-        and backlog_watch["pending"] > 0
+        and watch["pending"] > 0
     ):
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "最近 {} 个完成轮中 feature 类型零产出——循环在修补而非生长。两条补救路："
             "mine 的 user-gap 扫描器（确定性能力差集）或 Deep Expansion（视角扫描）；"
@@ -349,16 +354,16 @@ def build_check_payload(repo, full=False):
             "(deterministic capability gaps) or Deep Expansion (lens scan); do not "
             "grind existing types.".format(SUPPLY_GAP_ROUNDS),
         ))
-    if backlog_watch["pending"] >= 2 * candidates_per_round:
+    if watch["pending"] >= 2 * candidates_per_round:
         warnings.append(
             "Backlog pending ({}) is at least twice the batch width ({}); consider raising "
             "candidates_per_round to amortize the per-round fixed cost (verify, commit) over "
-            "more work.".format(backlog_watch["pending"], candidates_per_round)
+            "more work.".format(watch["pending"], candidates_per_round)
         )
     goals_unverified = state.unverified_goals(st, cfg)
-    ready_floor = _ready_valuable_count(backlog, cfg.get("min_candidate_value"))
+    ready_floor = ready_valuable_count(backlog, cfg.get("min_candidate_value"))
     if goals_unverified and ready_floor > 0:
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "goal {} 未关联到已完成轮次（--round）；尚有 {} 条 value>=floor 的 ready 候选，不得 finish".format(
                 ", ".join(goals_unverified), ready_floor),
@@ -385,8 +390,8 @@ def build_check_payload(repo, full=False):
     analysis_status, analysis_reason, analysis_doc = state.analysis_validity(
         repo, current_head=head_sha)
     commits_behind = state.analysis_commits_behind(repo, analysis=analysis_doc)
-    if backlog_watch["needs_expansion"] and analysis_status == "stale" and (commits_behind or 0) >= 3:
-        warnings.append(_check_text(
+    if watch["needs_expansion"] and analysis_status == "stale" and (commits_behind or 0) >= 3:
+        warnings.append(check_text(
             cfg,
             "分析缓存落后 HEAD {n} 个提交：下一波扩展前先 analysis-load + 全新扫描 + analysis-save".format(n=commits_behind),
             "analysis cache is {} commits stale; run analysis-load + analysis-save with a "
@@ -414,14 +419,14 @@ def build_check_payload(repo, full=False):
                 ", ".join(seed.get("id") or "" for seed in open_seed_list[:5])
             )
         )
-    action_hint = "expand" if (stop_reason is None and backlog_watch["needs_expansion"]) else (
+    action_hint = "expand" if (stop_reason is None and watch["needs_expansion"]) else (
         "stop" if stop_reason is not None else "work"
     )
     if (
         action_hint == "work"
         and (cfg.get("ranking_mode", "expected") or "expected") != "classic"
         and not selected_entries
-        and backlog_watch["ready"] > 0
+        and watch["ready"] > 0
     ):
         # Contract: action_hint=work must imply a non-empty recommended batch.
         # Quota/type/cutoff cuts emptied the batch while ready candidates sit
@@ -444,15 +449,15 @@ def build_check_payload(repo, full=False):
     # 零产的 mine——exhausted 时跳过降级，让位给 Deep Expansion 提示。
     exhausted_now = mining_exhausted(st)
     if stop_reason is None and mine_stale and not exhausted_now and action_hint in ("expand", "work"):
-        min_pending = backlog_watch.get("min_pending_candidates")
+        min_pending = watch.get("min_pending_candidates")
         if min_pending is None:
             min_pending = 3
         supply_thin = (
-            backlog_watch["pending"] == 0
-            or backlog_watch["ready"] == 0
-            or backlog_watch["pending"] < min_pending
+            watch["pending"] == 0
+            or watch["ready"] == 0
+            or watch["pending"] < min_pending
         )
-        quota_cut = bool(selected_empty_reason) and backlog_watch["ready"] > 0
+        quota_cut = bool(selected_empty_reason) and watch["ready"] > 0
         if supply_thin and not quota_cut:
             action_hint = "mine"
 
@@ -460,25 +465,25 @@ def build_check_payload(repo, full=False):
         # ONE actionable path replaces the formerly contradictory pair ("run
         # Deep Expansion now" vs "run deterministic mining first"): mine is the
         # first supply side, Deep Expansion only tops up what mining cannot.
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "Backlog 供给不足（pending={p}，ready={r}，min_pending_candidates={m}）："
             "先 `mine --apply`（再 backlog-rank）；mine 之后 backlog 仍薄才做 Deep Expansion 探索。"
             "Do not idle and do not finish — mining is the supply side.".format(
-                p=backlog_watch["pending"], r=backlog_watch["ready"],
-                m=backlog_watch["min_pending_candidates"],
+                p=watch["pending"], r=watch["ready"],
+                m=watch["min_pending_candidates"],
             ),
             "Backlog supply is thin (pending={p}, ready={r}, min_pending_candidates={m}): "
             "run `mine --apply` first (then backlog-rank); run Deep Expansion only if the "
             "backlog is still thin after mining. "
             "Do not idle and do not finish — mining is the supply side.".format(
-                p=backlog_watch["pending"], r=backlog_watch["ready"],
-                m=backlog_watch["min_pending_candidates"],
+                p=watch["pending"], r=watch["ready"],
+                m=watch["min_pending_candidates"],
             ),
         ) + seed_hint)
-    elif stop_reason is None and backlog_watch["needs_expansion"]:
-        if backlog_watch["pending"] == 0:
-            warnings.append(_check_text(
+    elif stop_reason is None and watch["needs_expansion"]:
+        if watch["pending"] == 0:
+            warnings.append(check_text(
                 cfg,
                 "backlog 无 pending 候选且确定性挖掘已新鲜。禁止空转等 deadline：立即 Deep Expansion"
                 "（派探索 subagent，用 backlog-add 补 3-5 条带证据候选）。空 backlog 是扩展触发器，"
@@ -490,27 +495,27 @@ def build_check_payload(repo, full=False):
                 "trigger, not a reason to stop."
                 + seed_hint,
             ))
-        elif backlog_watch["ready"] == 0:
-            warnings.append(_check_text(
+        elif watch["ready"] == 0:
+            warnings.append(check_text(
                 cfg,
                 "backlog 有 {} 条 pending 但 0 条依赖就绪。解开 depends-on 链，或对可独立开工的"
-                "候选做 Deep Expansion；禁止空转。".format(backlog_watch["pending"]),
+                "候选做 Deep Expansion；禁止空转。".format(watch["pending"]),
                 "Backlog has {} pending candidates but 0 are dependency-ready. "
                 "Unblock depends-on chains or Deep Expansion for independent work; "
-                "do not idle.".format(backlog_watch["pending"]),
+                "do not idle.".format(watch["pending"]),
             ))
         else:
-            warnings.append(_check_text(
+            warnings.append(check_text(
                 cfg,
                 "backlog pending（{}）低于 min_pending_candidates（{}）。下轮 begin 前先 Deep "
                 "Expansion（subagent 侦察）补池；不要硬磨最后几条瘦候选或空转——可同时 begin "
                 "既有 ready 候选并行扩展。".format(
-                    backlog_watch["pending"], backlog_watch["min_pending_candidates"]),
+                    watch["pending"], watch["min_pending_candidates"]),
                 "Backlog pending candidates ({}) is below min_pending_candidates ({}). "
                 "Top up via Deep Expansion (subagent scout) before the next begin-round; "
                 "do not grind the last thin candidates or idle. You may still begin-round "
                 "with existing ready candidates while expanding in parallel.".format(
-                    backlog_watch["pending"], backlog_watch["min_pending_candidates"]
+                    watch["pending"], watch["min_pending_candidates"]
                 ),
             ))
 
@@ -527,7 +532,7 @@ def build_check_payload(repo, full=False):
         "continue": stop_reason is None,
         "stop_reason": stop_reason,
         "warnings": warnings,
-        "backlog": backlog_watch,
+        "backlog": watch,
         "type_stats_drift": type_stats_drift,
         "action_hint": action_hint,
         # 轮次进度（预算可见性）：max_rounds 为 null 时 remain 亦为 null
@@ -652,7 +657,7 @@ def build_check_payload(repo, full=False):
              "continue / change goals / change budgets / stop — before continuing.").format(
                 n=anchor, m=checkpoint_every)
         )
-        warnings.append(_check_text(cfg, zh_msg, en_msg))
+        warnings.append(check_text(cfg, zh_msg, en_msg))
     payload["blocked_streak"] = blocked_streak
     payload["aborted_rounds"] = sum(
         1 for entry in (st.get("history") or [])
@@ -689,7 +694,7 @@ def build_check_payload(repo, full=False):
     }
     if max_waves is not None and waves_used >= max_waves and stop_reason is None:
         # `warnings` is the same list object already bound into payload.
-        warnings.append(_check_text(
+        warnings.append(check_text(
             cfg,
             "扩展波上限已达（{}/{}）：停止扩展、把剩余 backlog 做到停止条件，或用 `config-set "
             "--max-expansion-waves N` 提额。注意 max_tokens 看不到 subagent 开销（按 diff 估算），"

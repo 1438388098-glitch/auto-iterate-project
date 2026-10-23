@@ -6,7 +6,9 @@ server no longer blocks respawn."""
 
 import json
 import os
+import platform
 import signal
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,22 @@ from . import io
 
 IDLE_TIMEOUT_SECONDS = 30 * 60
 SNAPSHOT_TTL_SECONDS = 2.0
+
+
+class _DashboardHTTPServer(ThreadingHTTPServer):
+    """HTTPServer minus the fqdn lookup in server_bind. The stock
+    HTTPServer.server_bind calls socket.getfqdn(host), whose gethostbyaddr
+    path decodes the machine name through the active ANSI code page — on
+    hosts whose computer name is not representable there (CJK punctuation in
+    this machine's name, for one) it raises UnicodeDecodeError and the panel
+    dies at bind time, even though nothing served here reads server_name.
+    Bind plain and store the literal host."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 
 def _info_path(repo):
@@ -74,9 +92,19 @@ def info_alive(repo):
     The socket probe closes the pid-reuse window in the module docstring —
     a recycled pid on a dead server no longer blocks respawn. Probe trouble
     fails closed to False only when the port is configured and refused; a
-    missing port falls back to the pid check alone."""
+    missing port falls back to the pid check alone. A record carrying
+    ANOTHER host's hostname (dashboard.json on a shared disk) is treated as
+    alive: the local pid probe is meaningless for a foreign pid number, so
+    the reap verdict is only trusted same-host (same rule as the run lock,
+    io._acquire_lock). Records without the field predate it and stay
+    trusted as local."""
     info = read_info(repo)
-    if not info or not io._pid_alive(info.get("pid")):
+    if not info:
+        return False
+    hostname = info.get("hostname")
+    if hostname and hostname != platform.node():
+        return True
+    if not io._pid_alive(info.get("pid")):
         return False
     port = info.get("port")
     if not isinstance(port, int) or not (0 < port < 65536):
@@ -109,33 +137,67 @@ def clear_stale_info(repo):
         _unlink_info(repo)
 
 
-def _terminate(pid):
+def _kill_server_pid(pid):
+    """Best-effort kill returning True when the OS accepted it. taskkill's
+    exit code is the only failure signal on Windows (access denied, pid
+    already gone); POSIX os.kill reports failure by raising OSError."""
+    if sys.platform == "win32":
+        # taskkill 输出无需回读：3.6 无一键捕获 kwargs，显式 PIPE（candidate-395）
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+                creationflags=io.no_window_flags(),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
     try:
         os.kill(pid, signal.SIGTERM)
     except OSError:
-        pass
+        return False
+    return True
 
 
 def stop_server(repo):
     """Kill the recorded server (taskkill /F on Windows, SIGTERM elsewhere)
-    and always remove the info file. Returns False when nothing is recorded.
-    A liveness probe runs before the kill (wave16 candidate-433): after a
-    reboot a recycled PID must not be force-killed by `dashboard --stop`."""
+    and remove the info file only once the kill was accepted. Returns False
+    when nothing is recorded or the stop did not happen. A liveness probe
+    runs before the kill (wave16 candidate-433): after a reboot a recycled
+    PID must not be force-killed by `dashboard --stop`. A failed kill KEEPS
+    the info file and audits a WARN into log.jsonl — the record was just
+    proven to describe a live, unkilled server, and deleting it would hide
+    that fact and let a respawn strand the old process. A record from
+    another host is never killed from here: its pid number is meaningless
+    locally and taskkill could hit an unrelated process."""
     info = read_info(repo)
     if not info:
+        return False
+    hostname = info.get("hostname")
+    if hostname and hostname != platform.node():
+        print(
+            "[ERROR] dashboard.json records a server on host {} (pid {}). Refusing to stop "
+            "it from host {}: the pid number is meaningless across machines and killing it "
+            "could hit an unrelated local process. Remove {} manually if that run is "
+            "dead.".format(hostname, info.get("pid"), platform.node(), _info_path(repo)),
+            file=sys.stderr,
+        )
         return False
     if not info_alive(repo):
         _unlink_info(repo)
         return True
-    try:
-        if sys.platform == "win32":
-            # taskkill 输出无需回读：3.6 无一键捕获 kwargs，显式 PIPE（candidate-395）
-            subprocess.run(["taskkill", "/PID", str(info["pid"]), "/F"],
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
-        else:
-            _terminate(info["pid"])
-    finally:
-        _unlink_info(repo)
+    if not _kill_server_pid(info.get("pid")):
+        io.append_log(
+            repo, "dashboard", "warn",
+            reason="stop_server kill failed", pid=info.get("pid"),
+        )
+        print(
+            "[WARN] Could not kill the dashboard server (pid {}); the info file was kept "
+            "for a later retry.".format(info.get("pid")),
+            file=sys.stderr,
+        )
+        return False
+    _unlink_info(repo)
     return True
 
 
@@ -302,17 +364,27 @@ def _bind_server(host, port, handler, retries=3):
     """Bind with recovery: an explicit port that is taken falls back to a
     random free port (up to `retries` attempts) instead of dying — the
     panel is optional and must come up (design §5). `port=0` lets the OS
-    pick and cannot collide."""
+    pick and cannot collide. Binds through _DashboardHTTPServer so the
+    fqdn-free server_bind applies to every entry point."""
     last_err = None
     for attempt in range(max(1, retries)):
         try:
-            return ThreadingHTTPServer((host, port), handler)
+            return _DashboardHTTPServer((host, port), handler)
         except OSError as err:
             last_err = err
             if port == 0:
                 break
             port = 0
     raise last_err
+
+
+def _server_hostname():
+    """Hostname recorded into dashboard.json. platform.node() degrades to ''
+    when the name is undeterminable instead of raising — the fqdn/gethostbyaddr
+    family can raise UnicodeDecodeError for names outside the active ANSI code
+    page (see _DashboardHTTPServer for the bind-time twin of this problem).
+    An empty value is written as-is: readers treat it as unknown/local."""
+    return platform.node()
 
 
 def start_in_thread(repo, host="127.0.0.1"):
@@ -322,7 +394,8 @@ def start_in_thread(repo, host="127.0.0.1"):
     server = _bind_server(host, 0, handler)
     port = server.server_address[1]
     write_info(repo, {"pid": os.getpid(), "port": port,
-                      "started_at": io.now_iso(), "opened": False})
+                      "started_at": io.now_iso(), "opened": False,
+                      "hostname": _server_hostname()})
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, port
@@ -339,7 +412,8 @@ def serve(repo, port=0, auto_open=True, host="127.0.0.1"):
     server = _bind_server(host, port, handler)
     port = server.server_address[1]
     write_info(repo, {"pid": os.getpid(), "port": port,
-                      "started_at": io.now_iso(), "opened": False})
+                      "started_at": io.now_iso(), "opened": False,
+                      "hostname": _server_hostname()})
     # Serve BEFORE auto_open: webbrowser.open can block seconds while the
     # browser process spawns — the socket must already accept connections.
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -350,6 +424,10 @@ def serve(repo, port=0, auto_open=True, host="127.0.0.1"):
             webbrowser.open("http://{}:{}/".format(host, port))
         except Exception as err:
             # Headless/unattended hosts: stay silent on stderr, leave a trail.
+            # This server process appends through io.append_log concurrently
+            # with the main process — the accepted rotation race is documented
+            # in io.append_log; do not add locking here (audit trail, not a
+            # ledger).
             try:
                 io.append_log(repo, "dashboard", "warn", reason="auto_open failed", detail=str(err))
             except Exception:

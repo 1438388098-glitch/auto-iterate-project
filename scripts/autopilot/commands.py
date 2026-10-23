@@ -8,7 +8,6 @@ import json
 import math
 import sys
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 from . import config, io, state
@@ -17,13 +16,13 @@ from .secrets import scan_staged_diff
 from . import miner
 from .verify import detect_smoke_commands, detect_verify_commands
 from .check_view import (
-    _check_text,
-    _backlog_watch,
+    check_text,
+    backlog_watch,
     brief_rank_entry,
     build_check_payload,
     mining_exhausted,
     rank_for_selection,
-    _ready_valuable_count,
+    ready_valuable_count,
 )
 
 
@@ -361,7 +360,7 @@ def cmd_dashboard(args):
     try:
         ap_dash.serve(repo, port=args.port, auto_open=auto_open)
     except OSError as err:
-        print(_check_text(
+        print(check_text(
             cfg,
             "[ERROR] dashboard: 端口 {} 无法绑定（可能被占用）——用 --port 0 换随机端口重试。（{}）".format(
                 args.port, err),
@@ -379,8 +378,14 @@ def cmd_begin_round(args):
     with io.run_lock(repo):
         st = state.load_state(repo)
         if st["current_round"] is not None:
-            io.append_log(repo, "begin-round", "error", reason="round already open")
-            return emit_result(args, False, "[ERROR] A round is already open. Complete, block, or cancel it first.")
+            # Crash-window reconciliation (see _heal_unclosed_round): an
+            # interrupted close leaves terminal candidates under an open round;
+            # healing here keeps the user away from cancel-round, which would
+            # reset already-billed work to pending. Dry-run defers it — the
+            # refusal below keeps reporting the round as open.
+            if getattr(args, "dry_run", False) or _heal_unclosed_round(repo, st) is None:
+                io.append_log(repo, "begin-round", "error", reason="round already open")
+                return emit_result(args, False, "[ERROR] A round is already open. Complete, block, or cancel it first.")
 
         cfg = config.load_config(repo)
         drift = _feature_branch_guard(repo, st, cfg, "begin a round")
@@ -404,10 +409,10 @@ def cmd_begin_round(args):
             if stop_reason == "all goals met":
                 # The stop-reason string itself stays untouched (priority tests
                 # pin it); only the refusal message explains the way back in.
-                n = _ready_valuable_count(state.load_backlog(repo), cfg.get("min_candidate_value"))
+                n = ready_valuable_count(state.load_backlog(repo), cfg.get("min_candidate_value"))
                 return emit_result(
                     args, False,
-                    _check_text(
+                    check_text(
                         cfg,
                         "[ERROR] Autopilot 已停止：目标已全部达成（all goals met，expand_after_goals=false）。"
                         "backlog 尚有 {} 条 value>=min_candidate_value 的 ready 候选；"
@@ -419,7 +424,7 @@ def cmd_begin_round(args):
                 )
             return emit_result(
                 args, False,
-                _check_text(
+                check_text(
                     cfg,
                     "[ERROR] Autopilot 已停止（stopped）：{}。请 finish 或调整 config 后再开新轮。".format(stop_reason),
                     "[ERROR] Autopilot is stopped: {}. Finish or adjust the config before opening a new round.".format(stop_reason),
@@ -528,7 +533,7 @@ def cmd_begin_round(args):
                     zh_status = {"picked": "已拾取", "completed": "已完成", "blocked": "受阻"}.get(status, status)
                     return emit_result(
                         args, False,
-                        _check_text(
+                        check_text(
                             cfg,
                             "[ERROR] Candidate {} is already '{}'（状态已是 {}）——begin-round 重复拾取会静默改写"
                             "完成/受阻账本并使 state.type_stats 漂移。如需重新开工，请先 backlog-update --status pending。".format(
@@ -830,6 +835,87 @@ def _close_round(repo, st, current, status, counter_key, tokens, history_entry,
     state.save_state(repo, st)
 
 
+def _heal_unclosed_round(repo, st):
+    """Reconcile the crash window inside _close_round (backlog saved at
+    update_candidates_status, state saved last): a crash between the two
+    leaves the round's candidates already terminal while current_round stays
+    open. begin-round used to refuse that state and push the user into
+    cancel-round, which resets ALREADY-BILLED candidates to pending. When
+    every attached candidate is terminal, replay the close through
+    _close_round itself so the accounting stays single-sourced: counter,
+    history, token water marks (idempotent by construction — max(existing,
+    current) never double-bills lines the crashed close never persisted),
+    seed write-backs and type_stats are all re-applied on the persisted
+    (crashed) values, and candidate statuses are written back at the SAME
+    terminal value they already carry, so nothing is rolled back. The
+    original close's summary/commit_sha died with the crash; the rebuilt
+    history entry is flagged reconciled. Returns the reconciled status
+    string, or None when the round is not healable: no attached candidates,
+    any candidate still non-terminal (pending/picked — the round is
+    genuinely open), or mixed completed/blocked states no single
+    _close_round call could have produced. Callers skip reconciliation on
+    --dry-run: it mutates state, and the dry-run refusal keeps reporting the
+    round as open."""
+    current = st.get("current_round")
+    if not isinstance(current, dict):
+        return None
+    round_ids = state.round_candidate_ids(current)
+    if not round_ids:
+        return None
+    backlog = state.load_backlog(repo)
+    # A candidate removed after the crash (backlog-remove) abstains: the
+    # survivors still testify what the crashed close wrote.
+    statuses = [
+        (state.find_candidate(backlog, cid) or {}).get("status")
+        for cid in round_ids
+    ]
+    live = [s for s in statuses if s is not None]
+    if not live:
+        return None
+    if any(s not in ("completed", "blocked") for s in live):
+        return None
+    if "completed" in live and "blocked" in live:
+        return None
+    status = "completed" if live[0] == "completed" else "blocked"
+    # Mirror _resolve_tokens' no-override branch: bill the delta above the
+    # PERSISTED water marks — exactly the lines the crashed close failed to
+    # persist, never more.
+    billed_text = st.get("billed_text") or 0
+    billed_binary = st.get("billed_binary") or 0
+    tokens, total_text, total_binary = io.estimate_tokens_for_round(
+        repo, st.get("run_start_sha"), billed_text, billed_binary
+    )
+    billed = (max(billed_text, total_text), max(billed_binary, total_binary))
+    _close_round(
+        repo, st, current,
+        status=status,
+        counter_key="completed_rounds" if status == "completed" else "blocked_rounds",
+        tokens=tokens,
+        history_entry={
+            "round": current.get("round"),
+            "status": status,
+            "title": current.get("title"),
+            "summary": "",
+            "reason": "",
+            "candidate_id": current.get("candidate_id"),
+            # Marks the entry as reconstructed bookkeeping: the crashed
+            # close's summary/commit_sha are unrecoverable.
+            "reconciled_after_crash": True,
+        },
+        candidate_status=status,
+        candidate_round=current.get("round"),
+        seed_outcome=status,
+        billed=billed,
+    )
+    io.append_log(
+        repo, "begin-round", "reconciled",
+        round=current.get("round"), status=status,
+        reason="round candidates already terminal while the round stayed open; close replayed",
+        candidate_ids=round_ids,
+    )
+    return status
+
+
 def cmd_complete_round(args):
     repo = Path(args.repo).resolve()
     refused = _require_initialized(args, repo)
@@ -882,7 +968,7 @@ def cmd_complete_round(args):
                 io.append_log(repo, "complete-round", "error", reason="review score required")
                 return emit_result(
                     args, False,
-                    _check_text(
+                    check_text(
                         cfg,
                         "[ERROR] 已配置 review_threshold={} 但未提供 --review-score。请对本轮做 1-5 自评并传 --review-score。".format(review_threshold),
                         "[ERROR] review_threshold is {} but no --review-score was provided. "
@@ -894,7 +980,7 @@ def cmd_complete_round(args):
                     io.append_log(repo, "complete-round", "error", reason="review score below threshold")
                     return emit_result(
                         args, False,
-                        _check_text(
+                        check_text(
                             cfg,
                             "[ERROR] 自评 {} 低于 review_threshold {}（below review_threshold）。"
                             "返工并重新验证、改用 block-round，或传 --below-threshold 以低分完成收口（不计受阻）。".format(
@@ -1397,8 +1483,8 @@ def cmd_finish(args):
         # skill exists to prevent — refuse before any state mutation, so a
         # refused finish leaves the run (and any open round) untouched.
         backlog = state.load_backlog(repo)
-        watch = _backlog_watch(backlog, cfg)
-        ready_floor = _ready_valuable_count(backlog, cfg.get("min_candidate_value"))
+        watch = backlog_watch(backlog, cfg)
+        ready_floor = ready_valuable_count(backlog, cfg.get("min_candidate_value"))
         ready_any = any_ready_candidates(backlog)
         _, selected_count = rank_for_selection(backlog, st, cfg)
         # P0 anti-early-stop gate: an honest finish needs a reached stop
@@ -1425,7 +1511,7 @@ def cmd_finish(args):
             # Dry-run honesty（轮 15 候选 296）：预检必须回答真实调用会发生
             # 什么——gate 会拒的 dry-run 也报拒，而不是谎报「会成功」。
             if gate_blocks and not getattr(args, "force", False):
-                print(_check_text(
+                print(check_text(
                     cfg,
                     "[DRY-RUN] Would REFUSE to finish（预检：真实调用将被拒绝）：未达任何停止条件"
                     "且仍有工作（ready_any={}，ready_floor={}，selected={}，mining_exhausted={}）。".format(
@@ -1456,7 +1542,7 @@ def cmd_finish(args):
                 )
                 return emit_result(
                     args, False,
-                    _check_text(
+                    check_text(
                         cfg,
                         "[ERROR] Refusing to finish（拒绝收尾）：未达任何停止条件且仍有工作"
                         "（ready_any={}，ready_floor={}，selected={}，mining_exhausted={}）。"
@@ -2040,7 +2126,7 @@ def cmd_backlog_pick(args):
                           candidate_status=candidate.get("status"))
             return emit_result(
                 args, False,
-                _check_text(
+                check_text(
                     cfg,
                     "[ERROR] Candidate {} is already '{}'（状态已是 {}）——重复 pick 会静默改写完成/受阻账本"
                     "并使 state.type_stats 漂移。如需重新开工，请用 backlog-update --status pending。".format(

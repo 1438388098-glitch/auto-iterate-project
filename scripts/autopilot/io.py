@@ -178,9 +178,30 @@ def save_json(path, data):
         raise
 
 
-def run_git(repo, *args, timeout=120):
+def no_window_flags():
+    """Windows: suppress the console flash a child process causes when the
+    parent has no console (GUI agent hosts, pythonw launchers). getattr
+    fallback because the constant only exists from Python 3.7 — README pins
+    3.6 support, where 0 (the default behavior) is the only correct value.
+    0 on POSIX keeps the creationflags keyword harmless there."""
+    if os.name == "nt":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
+
+
+def run_git(repo, *args, timeout=120, soft_timeout=False):
+    """Run git and return the CompletedProcess, or None on timeout when
+    soft_timeout=True. The soft flag is reserved for callers that already
+    treat git failure as a warning (git_push's rc!=0 path): a timed-out push
+    must degrade like a refused push, not exit-2 a completed round. Every
+    other caller keeps the hard exit so a wedged git stops the loop loudly.
+    LC_ALL=C forces ASCII git messages: on zh Windows the GBK bytes would
+    otherwise surface as utf-8 replacement mojibake, and no caller parses
+    localized output (every format is an explicit --format/--porcelain flag;
+    the test harness already pins LC_ALL=C)."""
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
     try:
         result = subprocess.run(
             ["git", "-C", str(repo)] + list(args),
@@ -192,8 +213,16 @@ def run_git(repo, *args, timeout=120):
             check=False,
             env=env,
             timeout=timeout,
+            creationflags=no_window_flags(),
         )
     except subprocess.TimeoutExpired:
+        if soft_timeout:
+            print(
+                "[WARN] git command timed out after {}s (soft-fail): git {}".format(
+                    timeout, " ".join(list(args))),
+                file=sys.stderr,
+            )
+            return None
         print("[ERROR] git command timed out: git {}".format(" ".join(list(args))), file=sys.stderr)
         raise SystemExit(2)
     except OSError as exc:
@@ -355,6 +384,7 @@ def _pid_alive(pid):
                 encoding="utf-8",
                 errors="replace",
                 timeout=TASKLIST_TIMEOUT,
+                creationflags=no_window_flags(),
             )
         except (OSError, subprocess.SubprocessError):
             return True
@@ -544,6 +574,15 @@ def append_log(repo, event, status, **fields):
     path = repo / AUTOPILOT_DIR / LOG_FILENAME
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        # Known race, accepted (1.16 audit review): the dashboard server
+        # process and the main process both append through this function, and
+        # both may decide to rotate — two racing replaces can drop the
+        # rotation-moment append of the loser. Accepted because log.jsonl is
+        # an audit trail, not a ledger (the books live in state.json), the
+        # "a" append mode is near-atomic at these sizes, and the loss window
+        # is roughly one line per 5MB rotation. Upgrade to an OS-level lock
+        # (msvcrt.locking/flock around the check+rotate+append block) the day
+        # the log becomes load-bearing for reconciliation.
         if path.exists() and path.stat().st_size > LOG_ROTATE_BYTES:
             try:
                 for index in range(LOG_ROTATE_KEEP - 1, 0, -1):
@@ -679,7 +718,13 @@ def git_push(repo):
                     break
     if not remote:
         return None, "No git remote is configured."
-    result = run_git(repo, "push", remote, "{}:{}".format(branch, branch))
+    result = run_git(
+        repo, "push", remote, "{}:{}".format(branch, branch), soft_timeout=True)
+    if result is None:
+        # Timeout degrades exactly like rc!=0 (complete-round warns and exits
+        # 0): a slow network must not exit-2 a round whose work is committed
+        # locally. The WARN above already carries the command and the seconds.
+        return None, "git push timed out; the local commit stands — retry with the push command."
     if result.returncode != 0:
         return None, result.stderr.strip()
     return result.stdout.strip(), None
