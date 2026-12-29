@@ -9,7 +9,7 @@ brief 化，以及 mining_exhausted 的供给枯竭判据。commands.py 保留�
 
 from datetime import datetime, timezone
 
-from . import config, io, state
+from . import config, ideas, io, profiles, state
 
 def _mining_run_new(run):
     """New-finding count of a mining run, with the pre-1.5.1 field fallback."""
@@ -339,8 +339,14 @@ def build_check_payload(repo, full=False):
     # 准（backlog-update --type / backlog-remove 事后改写不了历史）；旧条目
     # 回退 round_candidate_ids + backlog 现查，查无此 id 计 unknown 排除。
     # pending==0 时让位给既有的 Deep Expansion 告警，不双响。
+    # 供给配比告警（1.16 机制三，1.17 修正门槛）：只数 status=="completed" 轮，
+    # 不再把 aborted/cancelled/blocked/revert 计入门槛。
+    completed_history_count = sum(
+        1 for entry in (st.get("history") or [])
+        if isinstance(entry, dict) and entry.get("status") == "completed"
+    )
     if (
-        len(st.get("history") or []) >= SUPPLY_GAP_ROUNDS
+        completed_history_count >= SUPPLY_GAP_ROUNDS
         and not _recent_rounds_completed_feature(st, backlog)
         and watch["pending"] > 0
     ):
@@ -381,11 +387,11 @@ def build_check_payload(repo, full=False):
     # （旧 state）回退窗口并集，行为不劣于修复前。
     lenses_used = []
     for lens in st.get("lenses_used_all") or []:
-        if lens not in lenses_used:
+        if lens in state.EXPANSION_LENSES and lens not in lenses_used:
             lenses_used.append(lens)
     for wave in waves:
         for lens in wave.get("lenses") or []:
-            if lens not in lenses_used:
+            if lens in state.EXPANSION_LENSES and lens not in lenses_used:
                 lenses_used.append(lens)
     analysis_status, analysis_reason, analysis_doc = state.analysis_validity(
         repo, current_head=head_sha)
@@ -528,6 +534,45 @@ def build_check_payload(repo, full=False):
         + st.get("cancelled_rounds", 0)
         + st.get("reverted_rounds", 0)
     )
+    # 1.17 Dual-track generative lenses + review health + dormant ideas.
+    gen_lenses_used = []
+    for lens in st.get("generative_lenses_used_all") or []:
+        if lens in state.GENERATIVE_LENSES and lens not in gen_lenses_used:
+            gen_lenses_used.append(lens)
+    for wave in waves:
+        for lens in wave.get("lenses") or []:
+            if lens in state.GENERATIVE_LENSES and lens not in gen_lenses_used:
+                gen_lenses_used.append(lens)
+    gen_lenses_unused = [lens for lens in state.GENERATIVE_LENSES if lens not in gen_lenses_used]
+    review_health = state.review_signal_health(backlog)
+    if review_health["collapsed"]:
+        warnings.append(check_text(
+            cfg,
+            "自评信号已坍缩（近 {n} 次评分中 {s} 分占比 {p:.0%}）：calibration 已自动回落 1.0，"
+            "请改用独立 reviewer subagent 或客观指标锚定评分。".format(
+                n=review_health["samples"], s=review_health["dominant_score"],
+                p=review_health["dominant_share"],
+            ),
+            "Review signal collapsed ({p:.0%} of last {n} scores are {s}): calibration reset "
+            "to 1.0. Use an independent reviewer subagent or objective metrics instead of "
+            "rubber-stamping self-scores.".format(
+                n=review_health["samples"], s=review_health["dominant_score"],
+                p=review_health["dominant_share"],
+            ),
+        ))
+    ideas_due = ideas.due_dormant_ideas(repo, st, cfg)
+    if ideas_due:
+        warnings.append(check_text(
+            cfg,
+            "有 {} 条休眠想法触发唤醒条件：{}（运行 idea-list 查看）".format(
+                len(ideas_due), ", ".join(item["id"] for item in ideas_due[:5])
+            ),
+            "{} dormant idea(s) now meet their revisit_when trigger: {} (run idea-list)".format(
+                len(ideas_due), ", ".join(item["id"] for item in ideas_due[:5])
+            ),
+        ))
+    active_profile = profiles.resolve_profile(repo, cfg.get("profile", "auto"))
+
     payload = {
         "continue": stop_reason is None,
         "stop_reason": stop_reason,
@@ -549,6 +594,14 @@ def build_check_payload(repo, full=False):
         "wave_no": state.expansion_wave_count(st),  # 单调序号，窗口裁剪不再冻结（candidate-403）
         "lenses_used": lenses_used,
         "lenses_unused": [lens for lens in state.EXPANSION_LENSES if lens not in lenses_used],
+        "leap": {
+            "profile": active_profile["name"],
+            "generative_lenses_used": gen_lenses_used,
+            "generative_lenses_unused": gen_lenses_unused,
+            "review_health": review_health,
+            "ideas_due": ideas_due,
+            "experiments": dict(st.get("experiment_stats") or state.default_experiment_stats()),
+        },
         "mining": {
             "runs": len(mining_runs),
             "last_findings": (last_mine or {}).get("findings"),

@@ -55,6 +55,13 @@ def default_config(repo):
         "predicted_ratchet": False,
         "max_expansion_per_round": None,
         "max_expansion_waves": None,
+        # 1.17 Divergent & Leap Engine knobs (all backwards-compatible defaults).
+        "profile": "auto",
+        "non_goals": [],
+        "portfolio": None,
+        "custom_scanners": [],
+        "custom_evaluators": [],
+        "auto_archive_completed": False,
         "dashboard": {"enabled": False, "auto_open": True, "port": 0, "domain_map": None},
     }
 
@@ -181,11 +188,18 @@ _CONFIG_FIELD_RULES = (
          "expand_after_goals", "predicted_ratchet"), "bool", None,
     ),
     (("commit_message_prefix",), "string", None),
+    # 1.17 Divergent & Leap Engine rules (table-driven, coverage-guarded).
+    (("profile",), "choice", (
+        "auto", "python-pkg", "node-web", "rust-cli", "go-service",
+        "game-project", "data-ml", "docs-content", "generic",
+    )),
+    (("non_goals", "custom_scanners", "custom_evaluators"), "string_array", None),
+    (("auto_archive_completed",), "bool", None),
 )
 
-# 注册表豁免：repo 由 load_config 强制回填、dashboard 是嵌套对象且自带专项
-# 校验，均不走机械谓词。
-_REGISTRY_EXEMPT_FIELDS = ("repo", "dashboard")
+# 注册表豁免：repo 由 load_config 强制回填、dashboard 与 portfolio 是嵌套对象
+# 且自带专项校验，均不走机械谓词。
+_REGISTRY_EXEMPT_FIELDS = ("repo", "dashboard", "portfolio")
 
 
 def field_int_rule(name):
@@ -312,6 +326,31 @@ def validate_config(merged, source=None):
                         "'dashboard.domain_map[{}]' must be {{\"name\": str, \"meaning\"?: str}}".format(prefix),
                         source,
                     )
+    portfolio = merged.get("portfolio")
+    if portfolio is not None:
+        if not isinstance(portfolio, dict):
+            _config_error(path, "'portfolio' must be an object or null", source)
+        total = 0.0
+        for lane in ("exploit", "growth", "explore"):
+            val = portfolio.get(lane, 0.0)
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) < 0:
+                _config_error(
+                    path,
+                    "'portfolio.{}' must be a non-negative finite number".format(lane),
+                    source,
+                )
+            total += float(val)
+        unknown_lanes = [k for k in portfolio if k not in ("exploit", "growth", "explore")]
+        if unknown_lanes:
+            _config_error(
+                path,
+                "'portfolio' contains unknown lanes: {} (valid: exploit, growth, explore)".format(
+                    ", ".join(sorted(str(k) for k in unknown_lanes))
+                ),
+                source,
+            )
+        if total <= 0.0:
+            _config_error(path, "'portfolio' lane weights must sum to a positive number", source)
 
 
 def save_config(repo, config):

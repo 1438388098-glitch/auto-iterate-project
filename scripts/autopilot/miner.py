@@ -7,6 +7,7 @@ stdlib-only and side-effect free (read-only).
 """
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -70,14 +71,15 @@ DOC_SUFFIXES = {".md", ".rst", ".txt"}
 # Compile failures with no meaningful line: null bytes, undecodable source.
 ENCODING_ERROR_RE = re.compile(r"null bytes|codec|decod", re.I)
 
-# Swallowed exceptions: the pass may share the except line or a later one,
-# and the except header may carry a trailing comment (blank/comment-only
-# lines in between are allowed, as before).
+# Swallowed exceptions: Python except: pass, JS/TS empty catch {}, Go empty
+# if err != nil {} / `_ = err`.
 SWALLOW_PASS_RE = re.compile(
     r"\bexcept\b[^:\n]*:(?:[ \t]*(?:#[^\n]*)?\n)+[ \t]+pass\b"
     r"|\bexcept\b[^:\n]*:[ \t]*pass\b",
     re.I,
 )
+JS_SWALLOW_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?://[^\n]*)?\s*\}")
+GO_SWALLOW_RE = re.compile(r"\bif\s+err\s*!=\s*nil\s*\{\s*(?://[^\n]*)?\s*\}|(?:^|[;{\s])_\s*=\s*err\b", re.M)
 
 # Test modules by basename; names merely containing "test" (contest.py) do not count.
 TEST_MODULE_RE = re.compile(r"(?:^|/)(?:test_[^/]*|[^/]*_test|test)\.py$", re.I)
@@ -146,12 +148,11 @@ def _finding(kind, title, reason, evidence, file=None, line=None,
 
 
 def scan_markers(repo, limit=30):
-    """TODO/FIXME/HACK/XXX markers with file:line."""
+    """TODO/FIXME/HACK/XXX markers with file:line (including explicit doc markers
+    outside fenced code blocks in markdown)."""
     findings = []
     self_name = Path(__file__).name
     for path in _iter_source_files(repo):
-        if path.suffix.lower() == ".md":
-            continue
         # Test-fixture markers are sample data, not tech debt: on this repo
         # every single marker finding lived inside a fixture string.
         if _is_test_path(_rel(repo, path)):
@@ -165,9 +166,20 @@ def scan_markers(repo, limit=30):
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        in_fence = False
+        is_md = path.suffix.lower() == ".md"
         for lineno, line in enumerate(text.splitlines(), 1):
+            if is_md and line.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if is_md and in_fence:
+                continue
             match = MARKER_RE.search(line)
             if not match:
+                continue
+            # Avoid noisy English prose matches like "todo list" in markdown
+            # unless written with a colon/dash or uppercase tag.
+            if is_md and not re.search(r"\b(TODO|FIXME|HACK|XXX)\s*[:\-]", line):
                 continue
             note = match.group(2).strip() or line.strip()
             rel = _rel(repo, path)
@@ -195,42 +207,44 @@ def scan_markers(repo, limit=30):
 
 
 def scan_swallowed(repo, limit=20):
-    """except Exception: pass / bare except: pass swallow failures silently.
+    """Silent exception/error swallowing across Python (except: pass), JS/TS
+    (empty catch {}), and Go (empty if err != nil {} / `_ = err`).
 
-    The scanner's own docstring contains both example forms — self-referential
-    like scan_markers' regex definitions, so the scanner skips its own file
-    (wave14 candidate-427): without the skip every `mine --apply` mints two
-    value-4 garbage candidates from this docstring."""
+    The scanner's own docstring/regex file is skipped so it never flags its own
+    example patterns."""
     self_name = Path(__file__).name
     findings = []
-    for path in _iter_source_files(repo, suffixes={".py"}):
-        if path.name == self_name:
-            continue
-        # except-pass in test files is usually a mocked-shape fixture; audit
-        # product code only (test paths are already excluded from test-gap's
-        # corpus and dead-export's defs for the same reason).
-        if _is_test_path(_rel(repo, path)):
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for match in SWALLOW_PASS_RE.finditer(text):
-            lineno = text[: match.start()].count("\n") + 1
-            rel = _rel(repo, path)
-            findings.append(_finding(
-                "swallowed",
-                "Stop swallowing exceptions at {}:{}".format(rel, lineno),
-                "Silent except-pass hides failures from tests and operators.",
-                "{}:{}: {}".format(rel, lineno, match.group(0).splitlines()[0].strip()[:120]),
-                file=rel,
-                line=lineno,
-                suggested_type="bugfix",
-                value=4,
-                effort=2,
-            ))
-            if len(findings) >= limit:
-                return findings
+    suffix_patterns = (
+        ({".py"}, SWALLOW_PASS_RE, "Silent except-pass hides failures from tests and operators."),
+        ({".js", ".jsx", ".ts", ".tsx"}, JS_SWALLOW_RE, "Empty catch block hides runtime errors."),
+        ({".go"}, GO_SWALLOW_RE, "Ignored Go error hides failures from callers and operators."),
+    )
+    for suffixes, regex, reason_text in suffix_patterns:
+        for path in _iter_source_files(repo, suffixes=suffixes):
+            if path.name == self_name:
+                continue
+            if _is_test_path(_rel(repo, path)):
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for match in regex.finditer(text):
+                lineno = text[: match.start()].count("\n") + 1
+                rel = _rel(repo, path)
+                findings.append(_finding(
+                    "swallowed",
+                    "Stop swallowing exceptions at {}:{}".format(rel, lineno),
+                    reason_text,
+                    "{}:{}: {}".format(rel, lineno, match.group(0).splitlines()[0].strip()[:120]),
+                    file=rel,
+                    line=lineno,
+                    suggested_type="bugfix",
+                    value=4,
+                    effort=2,
+                ))
+                if len(findings) >= limit:
+                    return findings
     return findings
 
 
@@ -360,16 +374,49 @@ def _unittest_subclass_names(repo):
     return names
 
 
+def _python_ast_referenced_names(text, skip_def_name=None):
+    """Collect symbol names actually referenced in Python AST (Name, Attribute,
+    Import, ImportFrom). Comments and string literals are excluded, eliminating
+    false negatives where common names like `run` or `state` appear in prose."""
+    refs = set()
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            refs.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            refs.add(node.attr)
+        elif isinstance(node, ast.alias):
+            refs.add(node.name.split(".")[0])
+            if node.asname:
+                refs.add(node.asname)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                refs.add(alias.name)
+                if alias.asname:
+                    refs.add(alias.asname)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if skip_def_name and node.name == skip_def_name:
+                continue
+    return refs
+
+
 def scan_test_gap(repo, limit=25):
-    """Public Python defs/classes with no obvious test reference."""
-    root = Path(repo)
-    test_blob = []
+    """Public Python defs/classes with no obvious AST test reference."""
+    test_refs = set()
+    test_texts = []
     test_files = []
     for path in _iter_source_files(repo, suffixes={".py"}):
         rel = _rel(repo, path)
         if _is_test_path(rel):
             try:
-                test_blob.append(path.read_text(encoding="utf-8", errors="replace"))
+                content = path.read_text(encoding="utf-8", errors="replace")
+                test_texts.append(content)
+                ast_refs = _python_ast_referenced_names(content)
+                if ast_refs is not None:
+                    test_refs.update(ast_refs)
             except OSError:
                 pass
             test_files.append(rel)
@@ -390,7 +437,6 @@ def scan_test_gap(repo, limit=25):
             )]
         return []
 
-    corpus = "\n".join(test_blob)
     cli_handlers = _cli_handler_names(repo)
     findings = []
     for path in _iter_source_files(repo, suffixes={".py"}):
@@ -400,11 +446,11 @@ def scan_test_gap(repo, limit=25):
         for _kind, name, lineno in _python_top_level_defs(path):
             if name in cli_handlers:
                 continue
-            if name not in corpus:
+            if name not in test_refs:
                 findings.append(_finding(
                     "test-gap",
                     "Cover public {} `{}` with tests".format(_kind.lower(), name),
-                    "No test file references this public symbol.",
+                    "No test file references this public symbol (AST check).",
                     "{}:{}: {} {}".format(rel, lineno, _kind.lower(), name),
                     file=rel,
                     line=lineno,
@@ -469,47 +515,56 @@ def scan_hotspot(repo, limit=10, before_sha=None):
 
 
 def scan_dead_export(repo, limit=15):
-    """Python public names defined in packages but never referenced elsewhere."""
+    """Python public names defined in packages but never referenced in AST
+    elsewhere (comments and strings do not count as live references)."""
     defs = []  # (name, rel, lineno)
-    chunks = []
+    all_refs = Counter()
+    fallback_chunks = []
     for path in _iter_source_files(repo, suffixes={".py"}):
         rel = _rel(repo, path)
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        chunks.append(text)
+        refs = _python_ast_referenced_names(text)
+        if refs is not None:
+            for ref in refs:
+                all_refs[ref] += 1
+        else:
+            fallback_chunks.append(text)
         for _kind, name, lineno in _python_top_level_defs(path):
             if name.startswith("test_"):
                 continue
             defs.append((name, rel, lineno))
-    corpus = "\n".join(chunks)
+    fallback_corpus = "\n".join(fallback_chunks) if fallback_chunks else ""
     test_cases = _unittest_subclass_names(repo)
     findings = []
     for name, rel, lineno in defs:
         if name in test_cases:
             continue
-        # Count occurrences outside the defining line.
-        occurrences = len(re.findall(r"\b" + re.escape(name) + r"\b", corpus))
-        if occurrences <= 1:
-            findings.append(_finding(
-                "dead-export",
-                "Remove or wire up unused public symbol `{}`".format(name),
-                "Defined once and never referenced — dead code or unfinished feature.",
-                "{}:{}: {}".format(rel, lineno, name),
-                file=rel,
-                line=lineno,
-                suggested_type="refactor",
-                value=3,
-                effort=2,
-            ))
-            if len(findings) >= limit:
-                break
+        if all_refs.get(name, 0) > 0:
+            continue
+        if fallback_corpus and re.search(r"\b" + re.escape(name) + r"\b", fallback_corpus):
+            continue
+        findings.append(_finding(
+            "dead-export",
+            "Remove or wire up unused public symbol `{}`".format(name),
+            "Defined at module level with zero AST references outside its definition.",
+            "{}:{}: {}".format(rel, lineno, name),
+            file=rel,
+            line=lineno,
+            suggested_type="refactor",
+            value=3,
+            effort=2,
+        ))
+        if len(findings) >= limit:
+            break
     return findings
 
 
 def scan_docs_drift(repo, limit=10):
-    """README documents commands/modules that are missing (and vice versa light check)."""
+    """README documents scripts, relative markdown links, or common repo paths
+    that are missing."""
     root = Path(repo)
     findings = []
     readme = None
@@ -524,22 +579,53 @@ def scan_docs_drift(repo, limit=10):
         text = readme.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return findings
-    # Scripts referenced in the README should exist.
+    seen_missing = set()
+    rel_readme = _rel(repo, readme)
+    # Scripts referenced in the README should exist (preserve exact legacy format).
     for match in re.finditer(r"scripts/([A-Za-z0-9_./-]+\.py)", text):
         rel_path = "scripts/" + match.group(1)
-        if not (root / rel_path).exists():
-            findings.append(_finding(
-                "docs-drift",
-                "Fix README reference to missing {}".format(rel_path),
-                "Documentation points at a file that is not in the repo.",
-                "{}: references {}".format(_rel(repo, readme), rel_path),
-                file=_rel(repo, readme),
-                suggested_type="docs",
-                value=3,
-                effort=1,
-            ))
-            if len(findings) >= limit:
-                return findings
+        if rel_path in seen_missing or (root / rel_path).exists():
+            continue
+        seen_missing.add(rel_path)
+        findings.append(_finding(
+            "docs-drift",
+            "Fix README reference to missing {}".format(rel_path),
+            "Documentation points at a file that is not in the repo.",
+            "{}: references {}".format(rel_readme, rel_path),
+            file=rel_readme,
+            suggested_type="docs",
+            value=3,
+            effort=1,
+        ))
+        if len(findings) >= limit:
+            return findings
+    # Relative markdown links `[label](./path.md)` or `[label](docs/x.md)`.
+    for match in re.finditer(r"\[[^\]]+\]\((?!https?://|mailto:|#)([^)\s#]+)(?:#[^)]*)?\)", text):
+        raw_target = match.group(1).strip()
+        if not raw_target or raw_target in seen_missing:
+            continue
+        if "<" in raw_target or ">" in raw_target or "*" in raw_target:
+            continue
+        target_path = (readme.parent / raw_target).resolve()
+        try:
+            target_path.relative_to(root.resolve())
+        except ValueError:
+            continue
+        if target_path.exists():
+            continue
+        seen_missing.add(raw_target)
+        findings.append(_finding(
+            "docs-drift",
+            "Fix README link to missing {}".format(raw_target),
+            "Documentation links to a local path that does not exist.",
+            "{}: references {}".format(rel_readme, raw_target),
+            file=rel_readme,
+            suggested_type="docs",
+            value=3,
+            effort=1,
+        ))
+        if len(findings) >= limit:
+            return findings
     return findings
 
 
@@ -558,8 +644,8 @@ _FLAG_CLAIM_RE = re.compile(r"^docs promise missing flag `([^`]+)`$")
 # 路线图类小节标题（收得很紧防误报）。
 _ROADMAP_HEADING_RE = re.compile(
     r"^#{1,6}\s*(roadmap|planned(?:\s+(?:features?|work|improvements?))?|"
-    r"future\s+(?:work|plans?|directions?|ideas?)|coming\s+soon|todo|"
-    r"未来计划|后续计划|路线图|规划)\s*[:：]?\s*$",
+    r"future\s+(?:work|plans?|directions?|ideas?)|coming\s+soon|next\s+steps?|ideas?|todo|"
+    r"未来计划|后续计划|拓展计划|路线图|规划)\s*[:：]?\s*$",
     re.I,
 )
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+)$")
@@ -682,47 +768,106 @@ def _roadmap_findings(text, rel, limit):
     return findings
 
 
+def _generic_entry_gap_findings(root, text, rel, limit):
+    """Generic doc-vs-entrypoint gap probe for non-autopilot repos:
+    - Node: README mentions `npm run <script>` missing from package.json.scripts
+    - Make: README mentions `make <target>` missing from Makefile targets."""
+    findings = []
+    pkg_json = root / "package.json"
+    if pkg_json.is_file() and len(findings) < limit:
+        try:
+            scripts = (json.loads(pkg_json.read_text(encoding="utf-8"))).get("scripts") or {}
+        except (ValueError, OSError):
+            scripts = {}
+        if isinstance(scripts, dict):
+            seen = set()
+            for match in re.finditer(r"\bnpm\s+run\s+([A-Za-z0-9:_-]+)", text):
+                name = match.group(1)
+                if name in seen or name in scripts:
+                    continue
+                seen.add(name)
+                line = text[: match.start()].count("\n") + 1
+                findings.append(_finding(
+                    USER_GAP_KIND,
+                    "docs promise missing command `npm run {}`".format(name),
+                    "{} documents `npm run {}` but package.json has no matching script.".format(rel, name),
+                    "{}:{}: `npm run {}`".format(rel, line, name),
+                    file=rel, line=line, suggested_type="feature", value=3, effort=3,
+                ))
+                if len(findings) >= limit:
+                    return findings
+    makefile = root / "Makefile"
+    if makefile.is_file() and len(findings) < limit:
+        try:
+            mk_text = makefile.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            mk_text = ""
+        targets = set(re.findall(r"(?m)^([A-Za-z0-9_.-]+)\s*:", mk_text))
+        if targets:
+            seen = set()
+            for match in re.finditer(r"\bmake\s+([A-Za-z0-9_.-]+)", text):
+                name = match.group(1)
+                if name.startswith("-") or name in seen or name in targets:
+                    continue
+                seen.add(name)
+                line = text[: match.start()].count("\n") + 1
+                findings.append(_finding(
+                    USER_GAP_KIND,
+                    "docs promise missing command `make {}`".format(name),
+                    "{} documents `make {}` but Makefile has no matching target.".format(rel, name),
+                    "{}:{}: `make {}`".format(rel, line, name),
+                    file=rel, line=line, suggested_type="feature", value=3, effort=3,
+                ))
+                if len(findings) >= limit:
+                    return findings
+    return findings
+
+
 def scan_user_gap(repo, limit=15):
-    """Docs promise vs shipped surface: claimed helper commands/flags that
-    do not exist, and roadmap/planned items with no implementation. The
-    forward-looking scanner (1.16 机制一) — the only kind that yields
-    feature-type supply from facts instead of judgment. Identity is the
-    normalized claim text, never the line number (see _gap_identity)."""
+    """Docs promise vs shipped surface: generic entry-point gaps (package.json
+    scripts, Makefile targets), roadmap items, and autopilot CLI surface checks
+    ONLY when the target repository itself ships scripts/autopilot/surface.py
+    (prevents dogfooding self-reference from firing on unrelated repos)."""
     root = Path(repo)
     findings = []
-    commands, flag_surface = _real_cli_surface()
+    is_autopilot_repo = (root / "scripts" / "autopilot" / "surface.py").is_file()
+    commands, flag_surface = _real_cli_surface() if is_autopilot_repo else (set(), {})
     for doc in _doc_files_for_gap(root):
         try:
             text = doc.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
         rel = _rel(repo, doc)
-        for span, command, flags in _claimed_cli_usage(text):
-            line = text[:span.start()].count("\n") + 1
-            evidence = "{}:{}: `{}`".format(rel, line, span.group(1))
-            if commands and command not in commands:
-                findings.append(_finding(
-                    USER_GAP_KIND,
-                    "docs promise missing command `{}`".format(command),
-                    "{} documents autopilot_state.py {} but the helper has no "
-                    "such command — either ship it or fix the doc.".format(rel, command),
-                    evidence, file=rel, line=line,
-                    suggested_type="feature", value=3, effort=3,
-                ))
-            else:
-                known = flag_surface.get(command) or set()
-                for flag in flags:
-                    if known and flag not in known:
-                        findings.append(_finding(
-                            USER_GAP_KIND,
-                            "docs promise missing flag `{} {}`".format(command, flag),
-                            "{} documents {} {} but the command does not accept "
-                            "it.".format(rel, command, flag),
-                            evidence, file=rel, line=line,
-                            suggested_type="feature", value=3, effort=3,
-                        ))
-            if len(findings) >= limit:
-                return findings
+        if is_autopilot_repo:
+            for span, command, flags in _claimed_cli_usage(text):
+                line = text[:span.start()].count("\n") + 1
+                evidence = "{}:{}: `{}`".format(rel, line, span.group(1))
+                if commands and command not in commands:
+                    findings.append(_finding(
+                        USER_GAP_KIND,
+                        "docs promise missing command `{}`".format(command),
+                        "{} documents autopilot_state.py {} but the helper has no "
+                        "such command — either ship it or fix the doc.".format(rel, command),
+                        evidence, file=rel, line=line,
+                        suggested_type="feature", value=3, effort=3,
+                    ))
+                else:
+                    known = flag_surface.get(command) or set()
+                    for flag in flags:
+                        if known and flag not in known:
+                            findings.append(_finding(
+                                USER_GAP_KIND,
+                                "docs promise missing flag `{} {}`".format(command, flag),
+                                "{} documents {} {} but the command does not accept "
+                                "it.".format(rel, command, flag),
+                                evidence, file=rel, line=line,
+                                suggested_type="feature", value=3, effort=3,
+                            ))
+                if len(findings) >= limit:
+                    return findings
+        findings.extend(_generic_entry_gap_findings(root, text, rel, limit - len(findings)))
+        if len(findings) >= limit:
+            return findings[:limit]
         findings.extend(_roadmap_findings(text, rel, limit - len(findings)))
         if len(findings) >= limit:
             return findings[:limit]
@@ -878,12 +1023,6 @@ def filter_new_findings(findings, existing_candidates):
         seen.update(_candidate_dedup_keys(candidate))
         if candidate.get("title"):
             seen.add(("title", candidate["title"][:80]))
-        file = candidate.get("file")
-        line = candidate.get("line")
-        if file and line:
-            seen.add(("pair", file, int(line)))
-        for token in re.findall(r"([\w./-]+):(\d+)", candidate.get("evidence") or ""):
-            seen.add(("pair", token[0], int(token[1])))
     out = []
     local = set()
     for finding in findings:
@@ -898,9 +1037,6 @@ def filter_new_findings(findings, existing_candidates):
             title = (finding.get("title") or "")[:80]
             if title and ("title", title) in seen:
                 continue
-            if kind not in MINE_KINDS and finding.get("file") and finding.get("line"):
-                if ("pair", finding["file"], int(finding["line"])) in seen:
-                    continue
         out.append(finding)
     return out
 

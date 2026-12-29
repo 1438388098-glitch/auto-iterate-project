@@ -23,13 +23,16 @@ LOCK_FILENAME = "lock"
 LOG_FILENAME = "log.jsonl"
 ANALYSIS_FILENAME = "analysis.json"
 DIRECTIVES_FILENAME = "directives.json"
+IDEAS_FILENAME = "ideas.json"
+CAPABILITIES_FILENAME = "capabilities.json"
+ARCHIVE_DIRNAME = "archive"
 RETROSPECTIVE_FILENAME = "retrospective.md"
 PHASE_REPORT_PREFIX = "phase-report-round-"
 
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 DEFAULT_MAX_ROUNDS = 10
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # Goal-event / direction-seed sizing constants (single authority — do not
 # hardcode these elsewhere). Seeds and events live in state.json with bounded
@@ -39,6 +42,8 @@ SEEDS_LIMIT = 50
 SEED_TEXT_LIMIT = 500
 EXPANSION_WAVES_LIMIT = 20
 FIELD_TEST_RUNS_LIMIT = 20
+IDEAS_LIMIT = 200
+EVAL_HISTORY_LIMIT = 50
 
 # Run/state sizing constants (single authority — do not hardcode these elsewhere).
 RUN_ID_LENGTH = 12
@@ -662,11 +667,52 @@ def estimate_tokens_for_round(repo, run_start_sha, billed_text, billed_binary):
     return tokens, total_text, total_binary
 
 
+def _untracked_units(repo):
+    """(text_lines, binary_files) across untracked non-ignored files outside
+    .autopilot/. Deferred commits leave new files untracked until the flush
+    round; omitting them caused token estimates to read 0 and cancel-round to
+    misclassify brand-new files as zero-work aborted probes."""
+    result = run_git(
+        repo, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"
+    )
+    if result.returncode != 0:
+        print(
+            "[ERROR] Could not list untracked files ({}); refusing to treat the worktree as "
+            "empty — max_tokens accounting would silently stop applying.".format(
+                (result.stderr or "").strip()[:200]),
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    text = 0
+    binary = 0
+    root = Path(repo)
+    for rel in (result.stdout or "").split("\0"):
+        if not rel or _is_autopilot_path(rel):
+            continue
+        target = root / rel
+        if not target.is_file():
+            continue
+        try:
+            raw = target.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:8192]:
+            binary += 1
+        else:
+            # Count logical lines matching git diff --numstat semantics.
+            lines = raw.count(b"\n")
+            if raw and not raw.endswith(b"\n"):
+                lines += 1
+            text += lines
+    return text, binary
+
+
 def worktree_units(repo):
-    """(text_lines, binary_files) changed in the working tree and the index
-    combined, measured against HEAD. Tuple form of worktree_change_lines.
-    A failed git diff fails closed (same invariant as estimate_tokens_for_round:
-    a silent zero would drain max_tokens of its teeth)."""
+    """(text_lines, binary_files) changed in the working tree, the index, and
+    untracked non-ignored files combined, measured against HEAD. Tuple form of
+    worktree_change_lines. A failed git diff/ls-files fails closed (same
+    invariant as estimate_tokens_for_round: a silent zero would drain
+    max_tokens of its teeth)."""
     text = 0
     binary = 0
     for diff_args in (("diff", "--numstat"), ("diff", "--cached", "--numstat")):
@@ -682,7 +728,38 @@ def worktree_units(repo):
         t, b = _parse_numstat(result.stdout)
         text += t
         binary += b
-    return text, binary
+    u_text, u_binary = _untracked_units(repo)
+    return text + u_text, binary + u_binary
+
+
+def net_diff_lines(repo, base_sha=None):
+    """Net line delta (added - removed) across base_sha..worktree+index+untracked.
+    Used by simplify-mode rounds to measure whether a round actually shrank the
+    codebase. Returns None when the diff cannot be computed."""
+    added = 0
+    removed = 0
+    if base_sha:
+        res = run_git(repo, "diff", "--numstat", base_sha)
+    else:
+        res = run_git(repo, "diff", "--numstat")
+    if res.returncode != 0:
+        return None
+    for line in res.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            added += int(parts[0])
+            removed += int(parts[1])
+    if not base_sha:
+        staged = run_git(repo, "diff", "--cached", "--numstat")
+        if staged.returncode == 0:
+            for line in staged.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                    added += int(parts[0])
+                    removed += int(parts[1])
+    u_text, _ = _untracked_units(repo)
+    added += u_text
+    return added - removed
 
 
 def worktree_change_lines(repo):

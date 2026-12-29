@@ -86,6 +86,9 @@ def default_state(repo, goals=None, config_fingerprint=None):
         "goal_seeds": [],
         "expansion_waves": [],
         "field_test_runs": [],
+        "generative_lenses_used_all": [],
+        "eval_metrics": [],
+        "experiment_stats": default_experiment_stats(),
         "current_round": None,
         "history": [],
         "stop_reason": None,
@@ -116,6 +119,9 @@ def migrate_state(state):
         "goal_seeds": [],
         "expansion_waves": [],
         "field_test_runs": [],
+        "generative_lenses_used_all": [],
+        "eval_metrics": [],
+        "experiment_stats": default_experiment_stats(),
         "repo": None,
         "created_at": io.now_iso(),
         "started_at": None,
@@ -161,7 +167,27 @@ _STATE_INT_KEYS = (
     "cancelled_rounds",
     "reverted_rounds",
     "estimated_tokens_used",
+    "billed_text",
+    "billed_binary",
+    "expansion_wave_seq",
 )
+
+
+def _is_strict_int(value):
+    """True for real ints only (excludes bool, since isinstance(True, int))."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def default_experiment_stats():
+    """Zeroed 1.17 experiment / simplification ledger stored in state.json."""
+    return {
+        "spikes_adopt": 0,
+        "spikes_kill": 0,
+        "spikes_pivot": 0,
+        "simplify_rounds": 0,
+        "simplify_net_lines": 0,
+        "user_walk_rounds": 0,
+    }
 
 
 def _state_type_error(path, message):
@@ -190,7 +216,7 @@ def _validate_state_types(repo, state):
     path = config.state_path_for(repo)
     for key in _STATE_INT_KEYS:
         value = state.get(key)
-        if value is not None and not isinstance(value, int):
+        if value is not None and not _is_strict_int(value):
             _state_type_error(path, "'{}' must be a number, got {}".format(key, type(value).__name__))
     if not isinstance(state.get("history", []), list):
         _state_type_error(path, "'history' must be an array")
@@ -227,10 +253,16 @@ def _validate_state_types(repo, state):
     if not isinstance(state.get("lenses_used_all", []), list):
         # 镜头跨窗总账（wave11 candidate-403）：≤16 项，order-preserving
         _state_type_error(path, "'lenses_used_all' must be an array")
+    if not isinstance(state.get("generative_lenses_used_all", []), list):
+        _state_type_error(path, "'generative_lenses_used_all' must be an array")
+    if not isinstance(state.get("eval_metrics", []), list):
+        _state_type_error(path, "'eval_metrics' must be an array")
+    if not isinstance(state.get("experiment_stats", {}), dict):
+        _state_type_error(path, "'experiment_stats' must be an object")
     current = state.get("current_round")
     if current is not None and not isinstance(current, dict):
         _state_type_error(path, "'current_round' must be an object or null")
-    if isinstance(current, dict) and not isinstance(current.get("round"), int):
+    if isinstance(current, dict) and not _is_strict_int(current.get("round")):
         # Without a valid round number every round-closing command would die in
         # a KeyError while begin-round refuses (round already open) — a bricked
         # run. Fail cleanly instead.
@@ -259,9 +291,9 @@ def load_state(repo):
         )
         raise SystemExit(2)
     old_schema = state.get("schema", 1)
-    if not isinstance(old_schema, int):
-        # Must be caught before any comparison: a null/string schema would
-        # otherwise die with a bare TypeError on the `<` below.
+    if not _is_strict_int(old_schema):
+        # Must be caught before any comparison: a null/string/bool schema would
+        # otherwise die with a bare TypeError or pass silently.
         _state_type_error(path, "'schema' must be a number, got {}".format(
             "null" if old_schema is None else type(old_schema).__name__))
     if old_schema > io.SCHEMA_VERSION:
@@ -674,9 +706,9 @@ def append_seed(st, seed):
     return seed
 
 
-# Deep Expansion lens rotation (single authority; SKILL.md's lens table mirrors
-# this order). expansion-record refuses lenses outside this tuple, and check
-# reports the unused remainder so the agent can rotate deliberately.
+# Deep Expansion lens rotation (single authority; references/expansion-lenses.md
+# mirrors this order). expansion-record accepts both audit lenses below and
+# GENERATIVE_LENSES (references/generative-lenses.md).
 EXPANSION_LENSES = (
     "architecture",
     "tests",
@@ -696,21 +728,34 @@ EXPANSION_LENSES = (
     "cross-cutting",
 )
 
+# 1.17 Dual-track generative lenses (single authority; mirrors
+# references/generative-lenses.md in the same order and spelling).
+GENERATIVE_LENSES = (
+    "user-journey",
+    "composition",
+    "inversion-deletion",
+    "friction-to-default",
+    "boundary-push",
+    "benchmark-gap",
+    "failure-ux",
+    "adjacent-possible",
+)
+
+ALL_LENSES = EXPANSION_LENSES + GENERATIVE_LENSES
+ROUND_MODES = ("implement", "spike", "simplify", "user-walk")
+ROUND_OUTCOMES = ("completed", "adopt", "kill", "pivot", "findings")
+
 
 def append_expansion_wave(st, lenses):
     """Append one Deep Expansion wave record with bounded growth (oldest
-    trimmed). Lenses are deduplicated and sorted — the record is a set
-    snapshot used to verify lens rotation across waves; `added` starts 0 at
-    record time and is backfilled by backlog-add per value-gated candidate of
-    origin predicted/expansion (candidate-386), so mining_exhausted's wave
-    term sees real wave yield. `lenses_used_all` (candidate-403) is the
-    order-preserving union across ALL waves ever recorded — the 20-entry
-    window forgets early waves, and the rotation guidance must not re-report
-    a used lens as unused."""
+    trimmed). Lenses may come from EXPANSION_LENSES (audit track) or
+    GENERATIVE_LENSES (generative track); each track keeps its own
+    cross-window union (`lenses_used_all` / `generative_lenses_used_all`)."""
     waves = st.setdefault("expansion_waves", [])
+    deduped = sorted(set(lenses or []))
     wave = {
         "at": io.now_iso(),
-        "lenses": sorted(set(lenses or [])),
+        "lenses": deduped,
         "added": 0,
     }
     waves.append(wave)
@@ -719,10 +764,18 @@ def append_expansion_wave(st, lenses):
     used_all = st.get("lenses_used_all")
     if not isinstance(used_all, list):
         used_all = []
-    for lens in wave["lenses"]:
-        if lens not in used_all:
-            used_all.append(lens)
+    gen_used_all = st.get("generative_lenses_used_all")
+    if not isinstance(gen_used_all, list):
+        gen_used_all = []
+    for lens in deduped:
+        if lens in GENERATIVE_LENSES:
+            if lens not in gen_used_all:
+                gen_used_all.append(lens)
+        else:
+            if lens not in used_all:
+                used_all.append(lens)
     st["lenses_used_all"] = used_all
+    st["generative_lenses_used_all"] = gen_used_all
     # Monotonic total, independent of the rolling window above: the wave cap
     # (max_expansion_waves) must count every wave ever recorded, not just the
     # ones still inside the window (len(expansion_waves) saturates).
@@ -1176,6 +1229,46 @@ def _candidate_type(candidate):
     return candidate_type
 
 
+REVIEW_COLLAPSE_MIN_SAMPLES = 10
+REVIEW_COLLAPSE_SHARE = 0.85
+
+
+def review_signal_health(backlog, min_samples=REVIEW_COLLAPSE_MIN_SAMPLES, share_threshold=REVIEW_COLLAPSE_SHARE):
+    """Detect self-review rubber-stamping (zero-variance collapse).
+
+    Dogfooding measured 270/288 reviews (93.8%) pinned to score 4 with zero 1s
+    or 2s: calibration silently inflated above 1.0 and fed the predicted
+    ratchet. When the latest window of scored completed candidates has one
+    score accounting for > share_threshold, mark the signal collapsed so
+    calibration neutralizes to 1.0 and check alerts the operator."""
+    scores = []
+    for candidate in (backlog or {}).get("candidates", []):
+        if candidate.get("status") != "completed":
+            continue
+        score = candidate.get("review_score")
+        if isinstance(score, (int, float)) and not isinstance(score, bool) and score == score:
+            scores.append(int(round(score)))
+    if len(scores) < min_samples:
+        return {
+            "samples": len(scores),
+            "collapsed": False,
+            "dominant_score": None,
+            "dominant_share": 0.0,
+        }
+    window = scores[-max(min_samples, 20):]
+    counts = {}
+    for value in window:
+        counts[value] = counts.get(value, 0) + 1
+    dominant_score = max(counts, key=lambda k: counts[k])
+    dominant_share = counts[dominant_score] / float(len(window))
+    return {
+        "samples": len(window),
+        "collapsed": dominant_share > share_threshold,
+        "dominant_score": dominant_score,
+        "dominant_share": round(dominant_share, 3),
+    }
+
+
 def compute_type_stats(backlog):
     """Per-type completion/block statistics derived from the backlog. Feeds ranking
     (expected value, saturation, prospective mix) and the retrospective report.
@@ -1234,6 +1327,7 @@ def compute_type_stats(backlog):
                     global_review_n += 1
             else:
                 entry["blocked"] += 1
+    health = review_signal_health(backlog)
     for entry in stats.values():
         done = entry["completed"] + entry["blocked"]
         entry["blocked_rate"] = round(entry["blocked"] / done, 3) if done else 0.0
@@ -1244,7 +1338,10 @@ def compute_type_stats(backlog):
         review_avg = round(entry["review_sum"] / entry["review_n"], 2) if entry["review_n"] else None
         entry["review_n"] = entry["review_n"]
         entry["review_avg"] = review_avg
-        if entry["review_n"] >= 3 and avg_value > 0 and review_avg is not None:
+        if health["collapsed"]:
+            # Zero-variance rubber-stamped self-reviews cannot calibrate value.
+            entry["calibration"] = 1.0
+        elif entry["review_n"] >= 3 and avg_value > 0 and review_avg is not None:
             entry["calibration"] = round(max(0.6, min(1.5, review_avg / avg_value)), 2)
         elif (
             entry["review_n"] < 3
@@ -1347,6 +1444,13 @@ def compute_predicted_account(backlog):
             blocked += 1
     done = completed + blocked
     blocked_rate = round(blocked / done, 3) if done else 0.0
+    health = review_signal_health(backlog)
+    if health["collapsed"]:
+        calibration = 1.0
+    elif review_n >= 3 and completed and value_sum > 0:
+        calibration = round(max(0.6, min(1.5, (review_sum / review_n) / (value_sum / completed))), 2)
+    else:
+        calibration = 1.0
     return {
         "completed": completed,
         "blocked": blocked,
@@ -1355,10 +1459,7 @@ def compute_predicted_account(backlog):
         "success_rate": round(1.0 - blocked_rate, 3),
         "review_n": review_n,
         "review_avg": round(review_sum / review_n, 2) if review_n else None,
-        "calibration": (
-            round(max(0.6, min(1.5, (review_sum / review_n) / (value_sum / completed))), 2)
-            if review_n >= 3 and completed and value_sum > 0 else 1.0
-        ),
+        "calibration": calibration,
     }
 
 
@@ -1561,6 +1662,33 @@ def _risk_weight_for(cfg, progress):
     return 0.05 + 0.10 * max(0.0, min(1.0, progress))
 
 
+def _candidate_lane(entry):
+    """Map a candidate onto its portfolio lane (exploit / growth / explore)."""
+    explicit = entry.get("lane")
+    if explicit in ("exploit", "growth", "explore"):
+        return explicit
+    origin = entry.get("origin") or "observed"
+    ctype = entry.get("type") or "feature"
+    if origin == "predicted":
+        return "explore"
+    if origin == "expansion" or ctype in ("feature", "perf"):
+        return "growth"
+    return "exploit"
+
+
+def _portfolio_explore_slots(cfg, batch_size):
+    """Reserved explore slots when cfg['portfolio'] is enabled; 0 when unset."""
+    portfolio = (cfg or {}).get("portfolio")
+    if not isinstance(portfolio, dict) or batch_size <= 0:
+        return 0
+    weights = [float(portfolio.get(k, 0.0) or 0.0) for k in ("exploit", "growth", "explore")]
+    total = sum(weights)
+    if total <= 0 or weights[2] <= 0:
+        return 0
+    raw = batch_size * (weights[2] / total)
+    return max(1, min(batch_size, int(round(raw)) or 1))
+
+
 def _mark_selection(entries, cfg, progress=None, predicted_account=None):
     """Mark the recommended round batch (`selected: true`). Selection is a
     constrained pick over the ranked list, separate from scoring:
@@ -1617,7 +1745,32 @@ def _mark_selection(entries, cfg, progress=None, predicted_account=None):
     predicted_count = 0
     expansion_count = 0
     cutoff_base = None
+    # 1.17 Portfolio exploration slot reservation (opt-in via cfg['portfolio']):
+    # reserves explore-lane seats before pure exploitation scoring consumes the
+    # whole batch, bypassing risk/confidence starvation while still respecting
+    # batch capacity. When portfolio is null (default), zero slots are reserved.
+    explore_slots = _portfolio_explore_slots(cfg, n)
+    if explore_slots > 0:
+        explore_candidates = [e for e in pool if _candidate_lane(e) == "explore"]
+        for entry in explore_candidates:
+            if len(selected) >= explore_slots:
+                break
+            origin = entry.get("origin") or "observed"
+            if origin == "predicted" and late_run and observed_ready:
+                continue
+            selected.append(entry)
+            if cutoff_base is None:
+                cutoff_base = entry["score"]
+            candidate_type = entry.get("type") or "feature"
+            type_counts[candidate_type] = type_counts.get(candidate_type, 0) + 1
+            if origin == "predicted":
+                predicted_count += 1
+            elif origin == "expansion":
+                expansion_count += 1
+    selected_ids = {e.get("id") for e in selected}
     for entry in pool:
+        if entry.get("id") in selected_ids:
+            continue
         origin = entry.get("origin") or "observed"
         if len(selected) >= n:
             entry["cut_reason"] = "batch_full"
@@ -2002,6 +2155,43 @@ def build_retrospective(repo, state, cfg, lang="zh"):
             ))
     out.append("")
 
+    # 1.17 Experiments, simplification & review-signal health ledger.
+    exp = state.get("experiment_stats") or {}
+    health = review_signal_health(backlog)
+    out.append("## {}".format("发散与实验结算" if zh else "Experiments & simplification"))
+    out.append("")
+    out.append("- Spike: adopt={} / kill={} / pivot={}".format(
+        exp.get("spikes_adopt", 0), exp.get("spikes_kill", 0), exp.get("spikes_pivot", 0)
+    ))
+    out.append("- Simplify: {} {} (net lines={:+d})".format(
+        exp.get("simplify_rounds", 0),
+        "轮" if zh else "rounds",
+        int(exp.get("simplify_net_lines", 0) or 0),
+    ))
+    out.append("- User-walk: {} {}".format(
+        exp.get("user_walk_rounds", 0),
+        "轮" if zh else "rounds",
+    ))
+    if health["collapsed"]:
+        out.append("- {}: {} (score={} share={:.0%}, n={})".format(
+            "自评信号健康" if zh else "Review signal health",
+            "已坍缩（calibration 已回落 1.0）" if zh else "COLLAPSED (calibration reset to 1.0)",
+            health["dominant_score"], health["dominant_share"], health["samples"],
+        ))
+    else:
+        out.append("- {}: {} (n={})".format(
+            "自评信号健康" if zh else "Review signal health",
+            "正常" if zh else "healthy",
+            health["samples"],
+        ))
+    eval_metrics = state.get("eval_metrics") or []
+    if eval_metrics and isinstance(eval_metrics[-1], dict):
+        latest_m = eval_metrics[-1].get("metrics") or {}
+        if latest_m:
+            summary_m = ", ".join("{}={}".format(k, latest_m[k]) for k in sorted(latest_m))
+            out.append("- {}: {}".format("最新评估指标" if zh else "Latest eval metrics", summary_m))
+    out.append("")
+
     checks = cfg.get("check_commands") or []
     out.append("## {}".format("验证命令" if zh else "Verification commands"))
     out.append("")
@@ -2043,7 +2233,7 @@ _STATUS_LABELS = {
         "handover": "待办交接（下一轮从这里接续）", "handover_total": "遗留 pending 候选",
         "handover_hint": "按 score 降序（ready 优先）；新 run 用显式 --candidate-id 接续，无需重新挖矿",
         "tokens": "估算 Token", "repo": "仓库", "none": "无",
-        "aborted": "空转取消",
+        "aborted_rounds": "空转取消",
         "deadline": "定时截止", "seeds": "方向假设（种子）",
         "seed_status": {"open": "待处理", "promoted": "已立项", "verified": "已验证",
                         "refuted": "已证伪", "rejected": "已否决", "pending": "待处理",
@@ -2059,7 +2249,7 @@ _STATUS_LABELS = {
         "handover": "Pending handover (next run starts here)", "handover_total": "pending candidates left",
         "handover_hint": "score-descending (ready first); a new run resumes with explicit --candidate-id — no re-mining needed",
         "tokens": "Estimated tokens", "repo": "Repo", "none": "none",
-        "aborted": "aborted rounds",
+        "aborted_rounds": "aborted rounds",
         "deadline": "Deadline timer", "seeds": "Direction seeds (predictions)",
         "seed_status": {"open": "open", "promoted": "promoted", "verified": "verified",
                         "refuted": "refuted", "rejected": "rejected", "pending": "pending",
@@ -2122,7 +2312,7 @@ def build_report(repo, state, cfg, lang="en"):
     )
     if aborted_n:
         out.append("- {}: {} ({})".format(
-            L.get("aborted", "aborted rounds"), aborted_n,
+            L.get("aborted_rounds", "aborted rounds"), aborted_n,
             "零工作取消，不消耗预算" if zh else "zero-work cancels, no budget burned"))
     out.append("- {}: {}".format(L["tokens"], state.get("estimated_tokens_used", 0)))
     out.append("")

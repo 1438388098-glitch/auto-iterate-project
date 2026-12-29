@@ -10,7 +10,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from . import config, io, state
+from . import config, ideas, io, plugins, state
 from .guard import path_allowed
 from .secrets import scan_staged_diff
 from . import miner
@@ -206,10 +206,28 @@ def cmd_init(args):
         if args.type_saturation_threshold < 0:
             return emit_result(args, False, "[ERROR] --type-saturation-threshold must be a non-negative integer.")
         cfg["type_saturation_threshold"] = args.type_saturation_threshold
-    if args.ranking_mode is not None:
+    if getattr(args, "ranking_mode", None) is not None:
         cfg["ranking_mode"] = args.ranking_mode
     if getattr(args, "predicted_ratchet", None) is not None:
         cfg["predicted_ratchet"] = bool(args.predicted_ratchet)
+    if getattr(args, "profile", None) is not None:
+        cfg["profile"] = args.profile
+    if getattr(args, "non_goals", None):
+        cfg["non_goals"] = list(args.non_goals)
+    if getattr(args, "portfolio", None) is not None:
+        parsed_portfolio = _parse_portfolio_arg(args.portfolio)
+        if parsed_portfolio is None:
+            return emit_result(
+                args, False,
+                "[ERROR] Invalid --portfolio value '{}'. Use JSON '{\"exploit\":0.7,\"growth\":0.2,\"explore\":0.1}' or '0.7,0.2,0.1'.".format(args.portfolio),
+            )
+        cfg["portfolio"] = parsed_portfolio
+    if getattr(args, "custom_scanners", None):
+        cfg["custom_scanners"] = list(args.custom_scanners)
+    if getattr(args, "custom_evaluators", None):
+        cfg["custom_evaluators"] = list(args.custom_evaluators)
+    if getattr(args, "auto_archive_completed", None) is not None:
+        cfg["auto_archive_completed"] = bool(args.auto_archive_completed)
     if args.min_candidate_value is not None:
         if args.min_candidate_value < 1 or args.min_candidate_value > 5:
             return emit_result(args, False, "[ERROR] --min-candidate-value must be an integer 1-5.")
@@ -483,7 +501,13 @@ def cmd_begin_round(args):
                 continue
             below = floor is not None and state._resolved_value(candidate) < floor
             (ready_below if below else ready_above).append(candidate)
-        if not candidate_ids:
+        mode = getattr(args, "mode", None) or "implement"
+        if mode not in state.ROUND_MODES:
+            return emit_result(
+                args, False,
+                "[ERROR] Invalid --mode '{}'. Must be one of {}.".format(mode, "|".join(state.ROUND_MODES)),
+            )
+        if not candidate_ids and mode == "implement":
             if ready_above:
                 io.append_log(repo, "begin-round", "error", reason="no candidate ids while ready backlog exists")
                 return emit_result(
@@ -635,6 +659,10 @@ def cmd_begin_round(args):
             "round": round_number,
             "title": args.title,
             "reason": args.reason,
+            "mode": mode,
+            "hypothesis": getattr(args, "hypothesis", None) or "",
+            "falsify_by": getattr(args, "falsify_by", None) or "",
+            "commit_shas": [],
             "candidate_id": candidate_ids[0] if candidate_ids else None,
             "candidate_ids": candidate_ids,
             "start_sha": start_sha,
@@ -935,15 +963,70 @@ def cmd_complete_round(args):
             io.append_log(repo, "complete-round", "error", reason="branch drift")
             return emit_result(args, False, drift)
 
-        if args.commit_sha:
-            verify = io.run_git(repo, "rev-parse", "--verify", "--quiet", args.commit_sha + "^{commit}")
+        round_mode = current.get("mode") or "implement"
+        outcome = getattr(args, "outcome", None) or (
+            "findings" if round_mode == "user-walk" else "completed"
+        )
+        if outcome not in state.ROUND_OUTCOMES:
+            io.append_log(repo, "complete-round", "error", reason="invalid outcome")
+            return emit_result(
+                args, False,
+                "[ERROR] Invalid --outcome '{}'. Must be one of {}.".format(
+                    outcome, "|".join(state.ROUND_OUTCOMES)
+                ),
+            )
+
+        commit_sha = args.commit_sha
+        round_shas = list(current.get("commit_shas") or [])
+        if commit_sha == "auto" or (commit_sha is None and round_shas):
+            commit_sha = round_shas[-1] if round_shas else None
+
+        if commit_sha:
+            verify = io.run_git(repo, "rev-parse", "--verify", "--quiet", commit_sha + "^{commit}")
             if verify.returncode != 0:
                 io.append_log(repo, "complete-round", "error", reason="invalid commit sha")
                 return emit_result(
                     args, False,
                     "[ERROR] --commit-sha does not resolve to a commit: {}. Use the exact SHA the "
-                    "commit helper printed (git log -1 --format=%H to recover).".format(args.commit_sha),
+                    "commit helper printed (git log -1 --format=%H to recover).".format(commit_sha),
                 )
+            resolved_sha = verify.stdout.strip()
+            anc = io.run_git(repo, "merge-base", "--is-ancestor", resolved_sha, "HEAD")
+            if anc.returncode != 0:
+                io.append_log(repo, "complete-round", "error", reason="commit sha not in HEAD ancestry")
+                return emit_result(
+                    args, False,
+                    "[ERROR] --commit-sha {} is not an ancestor of HEAD; refusing to bind an off-branch commit to round {}.".format(
+                        commit_sha, current["round"]
+                    ),
+                )
+            prior_used = next(
+                (
+                    h.get("round") for h in (st.get("history") or [])
+                    if isinstance(h, dict)
+                    and h.get("status") == "completed"
+                    and h.get("commit_sha")
+                    and (h.get("commit_sha") == resolved_sha or resolved_sha.startswith(h.get("commit_sha")))
+                    and resolved_sha not in round_shas
+                ),
+                None,
+            )
+            if prior_used is not None:
+                io.append_log(repo, "complete-round", "error", reason="duplicate commit sha", prior_round=prior_used)
+                return emit_result(
+                    args, False,
+                    "[ERROR] --commit-sha {} is already recorded on completed round {}; refusing to double-attribute a commit.".format(
+                        commit_sha, prior_used
+                    ),
+                )
+            run_start = st.get("run_start_sha")
+            if run_start and run_start != io.EMPTY_TREE:
+                if resolved_sha == run_start:
+                    print(
+                        "[WARN] --commit-sha {} equals run_start_sha (baseline commit before this run).".format(commit_sha),
+                        file=sys.stderr,
+                    )
+            commit_sha = args.commit_sha if (args.commit_sha and args.commit_sha != "auto") else resolved_sha
 
         tokens, billed = _resolve_tokens(args, repo, st)
         if getattr(args, "dry_run", False):
@@ -1000,6 +1083,46 @@ def cmd_complete_round(args):
         # 一次 porcelain 解析供 touched_files 与 deferred_dirty_files 共用
         # （轮 12 perf 候选：两处背靠背各 spawn 一次 status）。
         uncommitted_now = io.uncommitted_paths(repo)
+        net_lines = None
+        if round_mode == "simplify":
+            net_lines = io.net_diff_lines(repo, current.get("start_sha"))
+            if net_lines is not None and net_lines > 0:
+                print(
+                    "[WARN] simplify-mode round {} grew the codebase by {:+d} net lines "
+                    "(target <= 0). Consider trimming or switching mode.".format(current["round"], net_lines),
+                    file=sys.stderr,
+                )
+        exp_stats = st.get("experiment_stats")
+        if not isinstance(exp_stats, dict):
+            exp_stats = state.default_experiment_stats()
+            st["experiment_stats"] = exp_stats
+        if round_mode == "spike":
+            if outcome == "adopt":
+                exp_stats["spikes_adopt"] = int(exp_stats.get("spikes_adopt") or 0) + 1
+            elif outcome == "kill":
+                exp_stats["spikes_kill"] = int(exp_stats.get("spikes_kill") or 0) + 1
+                try:
+                    ideas.add_idea(
+                        repo,
+                        title=args.title or current.get("title") or "Spike {}".format(current["round"]),
+                        why=current.get("hypothesis") or current.get("reason") or "",
+                        falsify_by=current.get("falsify_by") or "",
+                        lane="explore",
+                        status="killed",
+                        source="spike-round-{}".format(current["round"]),
+                        outcome_notes=args.summary or "",
+                    )
+                except (ValueError, OSError):
+                    pass
+            elif outcome == "pivot":
+                exp_stats["spikes_pivot"] = int(exp_stats.get("spikes_pivot") or 0) + 1
+        elif round_mode == "simplify":
+            exp_stats["simplify_rounds"] = int(exp_stats.get("simplify_rounds") or 0) + 1
+            if net_lines is not None:
+                exp_stats["simplify_net_lines"] = int(exp_stats.get("simplify_net_lines") or 0) + int(net_lines)
+        elif round_mode == "user-walk":
+            exp_stats["user_walk_rounds"] = int(exp_stats.get("user_walk_rounds") or 0) + 1
+
         _close_round(
             repo, st, current,
             status="completed",
@@ -1008,9 +1131,12 @@ def cmd_complete_round(args):
             history_entry={
                 "round": current["round"],
                 "status": "completed",
+                "mode": round_mode,
+                "outcome": outcome,
+                "net_lines": net_lines,
                 "title": args.title or current.get("title"),
                 "summary": args.summary or "",
-                "commit_sha": args.commit_sha,
+                "commit_sha": commit_sha,
                 "estimated_tokens": tokens,
                 "candidate_id": current.get("candidate_id"),
                 # commit --round reads this to refuse absorbing the round's
@@ -1044,14 +1170,15 @@ def cmd_complete_round(args):
             )
         io.append_log(
             repo, "complete-round", "success",
-            round=current["round"], commit_sha=args.commit_sha, estimated_tokens=tokens,
+            round=current["round"], commit_sha=commit_sha, estimated_tokens=tokens,
+            mode=round_mode, outcome=outcome,
         )
 
         if st.get("completed_rounds", 0) % io.PHASE_REPORT_INTERVAL == 0:
             state.write_phase_report(repo, st, cfg)
 
         push_warning = None
-        if cfg.get("push") and args.commit_sha:
+        if cfg.get("push") and commit_sha:
             output, err = io.git_push(repo)
             if err:
                 io.append_log(repo, "push", "error", error=err)
@@ -1062,9 +1189,9 @@ def cmd_complete_round(args):
         if push_warning:
             print("[WARN] Round completed but push failed: {}".format(push_warning), file=sys.stderr)
             return emit_result(args, True, "[OK] Round completed (push failed, see warning).",
-                               data={"round": current["round"], "commit_sha": args.commit_sha})
+                               data={"round": current["round"], "commit_sha": commit_sha, "mode": round_mode, "outcome": outcome})
         return emit_result(args, True, "[OK] Round completed.",
-                           data={"round": current["round"], "commit_sha": args.commit_sha})
+                           data={"round": current["round"], "commit_sha": commit_sha, "mode": round_mode, "outcome": outcome})
 
 
 def cmd_block_round(args):
@@ -1692,6 +1819,9 @@ def cmd_finish(args):
                     print("[OK] Reports archived to docs/autopilot/.")
             except OSError as exc:
                 print("[WARN] Report archiving failed: {}".format(exc), file=sys.stderr)
+        if cfg.get("auto_archive_completed"):
+            from . import commands_leap as _cl
+            _cl.archive_completed_locked(repo, st, dry_run=False)
         message = "[OK] Autopilot run finished."
         if deleted_branch:
             zh_msg = (cfg.get("report_lang") or "zh") == "zh"
@@ -1877,6 +2007,8 @@ def cmd_backlog_add(args):
                 based_on = seed.get("source_goal") or ""
             candidate["based_on"] = based_on or ""
             candidate["evidence"] = getattr(args, "evidence", None) or ""
+        if getattr(args, "lane", None):
+            candidate["lane"] = args.lane
         if getattr(args, "dry_run", False):
             print(
                 "[DRY-RUN] Would add candidate {} ({}): {}.".format(
@@ -2505,6 +2637,13 @@ def cmd_commit(args):
         try:
             sha = io.run_git(repo, "rev-parse", "HEAD").stdout.strip()
             if round_no is not None:
+                # 1.17 Auto-bind committed SHA onto the open round so
+                # complete-round never relies on copy-pasted SHAs.
+                open_cur = st.get("current_round")
+                if args.round is None and isinstance(open_cur, dict) and open_cur.get("round") == round_no:
+                    shas = open_cur.setdefault("commit_shas", [])
+                    if sha and sha not in shas:
+                        shas.append(sha)
                 # seed-002 延伸（1.9）：批量 flush 时把批次 sha 记入本批各轮
                 # （无独立 sha 的 completed 轮），观察台时间轴据此获得准逐轮锚点。
                 for entry in st.get("history") or []:
@@ -2851,6 +2990,32 @@ def cmd_config_set(args):
         requested["check_commands"] = []
     elif args.check_commands:
         requested["check_commands"] = list(args.check_commands)
+    if getattr(args, "profile", None) is not None:
+        requested["profile"] = args.profile
+    if getattr(args, "clear_portfolio", False):
+        requested["portfolio"] = None
+    elif getattr(args, "portfolio", None) is not None:
+        parsed_portfolio = _parse_portfolio_arg(args.portfolio)
+        if parsed_portfolio is None:
+            return emit_result(
+                args, False,
+                "[ERROR] Invalid --portfolio value '{}'. Use JSON or 'exploit,growth,explore'.".format(args.portfolio),
+            )
+        requested["portfolio"] = parsed_portfolio
+    if getattr(args, "clear_non_goals", False):
+        requested["non_goals"] = []
+    elif getattr(args, "non_goals", None):
+        requested["non_goals"] = list(args.non_goals)
+    if getattr(args, "clear_custom_scanners", False):
+        requested["custom_scanners"] = []
+    elif getattr(args, "custom_scanners", None):
+        requested["custom_scanners"] = list(args.custom_scanners)
+    if getattr(args, "clear_custom_evaluators", False):
+        requested["custom_evaluators"] = []
+    elif getattr(args, "custom_evaluators", None):
+        requested["custom_evaluators"] = list(args.custom_evaluators)
+    if getattr(args, "auto_archive_completed", None) is not None:
+        requested["auto_archive_completed"] = bool(args.auto_archive_completed)
     # Dashboard fields are nested under "dashboard" in config.json, so they
     # collect into a partial dict instead of `requested` (whose keys are
     # top-level) and are merged into cfg["dashboard"] right before the save
@@ -2885,6 +3050,11 @@ def cmd_config_set(args):
             "--max-expansion-waves/--clear-max-expansion-waves, "
             "--max-blocked-in-a-row/--clear-max-blocked-in-a-row, "
             "--predicted-ratchet/--no-predicted-ratchet, "
+            "--profile, --portfolio/--clear-portfolio, "
+            "--non-goal/--clear-non-goals, "
+            "--custom-scanner/--clear-custom-scanners, "
+            "--custom-evaluator/--clear-custom-evaluators, "
+            "--auto-archive-completed/--no-auto-archive-completed, "
             "--dashboard/--no-dashboard, --dashboard-port).",
         )
 
@@ -2952,24 +3122,48 @@ def cmd_config_set(args):
         )
 
 
+def _parse_portfolio_arg(raw):
+    """Parse --portfolio JSON object or 'exploit,growth,explore' weights."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            return None
+        return None
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 3:
+        return None
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError:
+        return None
+    if any(not math.isfinite(v) or v < 0 for v in vals) or sum(vals) <= 0:
+        return None
+    return {"exploit": vals[0], "growth": vals[1], "explore": vals[2]}
+
+
 def cmd_expansion_record(args):
     """Record one Deep Expansion wave's lens set into state.expansion_waves.
-    Makes the SKILL.md lens-rotation rule ("never the same set twice") auditable:
-    check reports wave_no / lenses_used / lenses_unused from these records, and
-    repeating the previous wave's exact set warns instead of silently passing."""
+    Makes the lens-rotation rule auditable across both tracks (audit
+    EXPANSION_LENSES and generative GENERATIVE_LENSES)."""
     repo = Path(args.repo).resolve()
     refused = _require_initialized(args, repo, message="[ERROR] Autopilot not initialized. Run init first.")
     if refused is not None:
         return refused
     with io.run_lock(repo):
         lenses = list(args.lens or [])
-        unknown = [lens for lens in lenses if lens not in state.EXPANSION_LENSES]
+        unknown = [lens for lens in lenses if lens not in state.ALL_LENSES]
         if unknown:
             io.append_log(repo, "expansion-wave", "error", reason="unknown lens", lenses=unknown)
             return emit_result(
                 args, False,
                 "[ERROR] Unknown expansion lens: {}. Must be one of: {}.".format(
-                    ", ".join(unknown), ", ".join(state.EXPANSION_LENSES)
+                    ", ".join(unknown), ", ".join(state.ALL_LENSES)
                 ),
             )
         # Checked only when a cap is configured, so uncapped runs pay no extra
@@ -3331,10 +3525,21 @@ def cmd_mine(args):
             # None takes the default; an explicit 0 is honored as 0, not as the default.
             # before_sha bounds hotspot to pre-run history: the run's own fresh
             # commits are work in progress, not pre-existing hotspots.
+            per_kind = 20 if limit is None else limit
             result = miner.mine_repo(
-                repo, kinds=kinds, per_kind_limit=20 if limit is None else limit,
+                repo, kinds=kinds, per_kind_limit=per_kind,
                 before_sha=st.get("run_start_sha"),
             )
+            cfg = config.load_config(repo)
+            custom_scanners = cfg.get("custom_scanners") or []
+            if custom_scanners and (not kinds or "plugin" in kinds):
+                p_findings, p_warnings = plugins.run_custom_scanners(repo, custom_scanners, limit=per_kind)
+                for w in p_warnings:
+                    print("[WARN] {}".format(w), file=sys.stderr)
+                if p_findings:
+                    result["findings"].extend(p_findings)
+                    result["by_kind"]["plugin"] = len(p_findings)
+                    result["count"] = len(result["findings"])
         except ValueError as exc:
             return emit_result(args, False, "[ERROR] {}".format(exc))
         backlog = state.load_backlog(repo)
@@ -3520,6 +3725,8 @@ def cmd_round_prep(args):
     else:
         payload["analysis"]["cached"] = None
     payload["directives"] = state.load_directives(repo).get("directives") or []
+    if cfg.get("non_goals"):
+        payload["non_goals"] = list(cfg.get("non_goals") or [])
 
     open_round = st.get("current_round")
     # Round numbers come from the monotonic `round_seq` (begin-round does

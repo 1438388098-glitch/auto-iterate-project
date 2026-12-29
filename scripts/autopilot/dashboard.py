@@ -335,7 +335,21 @@ def _make_handler(repo):
             self.end_headers()
             self.wfile.write(body)
 
+        def _host_allowed(self):
+            # Basic DNS-rebinding guard for the localhost-only read-only panel.
+            host_header = (self.headers.get("Host") or "").strip().lower()
+            if not host_header:
+                return True
+            if host_header.startswith("["):
+                hostname = host_header.split("]", 1)[0] + "]"
+            else:
+                hostname = host_header.split(":", 1)[0]
+            return hostname in ("127.0.0.1", "localhost", "[::1]")
+
         def do_GET(self):
+            if not self._host_allowed():
+                self._send(403, b'{"error": "forbidden-host"}', "application/json")
+                return
             Handler.last_request_at = time.time()
             if self.path == "/" or self.path.startswith("/?"):
                 # 每请求现读磁盘：改页面无需重启服务器，也无需预缓存。

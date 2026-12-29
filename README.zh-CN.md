@@ -2,7 +2,7 @@
 
 # Auto Iterate Project
 
-版本 1.16.1 — 发布历史见 [CHANGELOG.md](CHANGELOG.md)。
+版本 1.17.0 — 发布历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 在 agent 会话中自动迭代任意 git 项目：分析仓库、挑选下一个高价值改进、实施小步变更、验证、提交，然后循环往复，直到达成目标，或配置的预算（轮数 / 分钟数 / token 数 / 绝对截止时间）用尽。
 
@@ -40,7 +40,7 @@ skill 的入口是 [SKILL.md](SKILL.md) —— agent 读取它、运行 `detect-
 - **分支生命周期**：feature 模式的运行会回收失效的 `autopilot/*` 分支——`init` 清理已合并的遗留分支，`finish` 在运行分支已合并后将其删除，`branch-gc` 在后续合并之后清理。未合并的工作永不删除。
 - **确定性 helper**：以上一切通过 `scripts/autopilot_state.py`（Python 3.8+，仅标准库）运行，由一套精简的测试覆盖，横跨 Linux 与 Windows 上的 3.8–3.13（`--smoke` 用于约 1 分钟、视机器而定的快类检查）。
 - **观测面板（可选）**：一个仅限 127.0.0.1 访问的只读 web 面板，在运行开始时打开——进化树（domain → module → file）与逐轮卡片流并排展示，支持回放。树在 init 时由一次全项目扫描播种（state.project_map：完整骨架、每模块文件数），各轮再把活动叠加其上；token 统计是"变更等价"的代理指标，并非 LLM 用量。纯标准库实现；主循环从不依赖它（`dashboard --stop` 可将其关闭）。
-- **向前生长（1.16）**：四个机制——确定性的新方向供给路径（`user-gap` 扫描器，mine 的第 8 个、唯一从事实产出 feature 供给的：文档声称但缺失的命令/flag、没有实现的路线图项）、两件可见性仪表（逐轮类型快照与「在缝补、不在生长」告警，复盘按 observed/expansion/predicted 做 origin 结算）、一个可选的预测棘轮（默认关——预测子账兑现率达标后 predicted 配额 1→2→3 升档；关闭时决策层不变），以及外部实测台账（`field-test-record` 记录对其他仓库的无人值守运行）。
+- **发散与跃迁引擎（1.17）**：双轨扩展（16 审校视角 + 8 生成式视角）、四种轮模式（`implement`/`spike`/`simplify`/`user-walk`，其中 `spike --outcome kill` 不计受阻并沉淀至 `ideas.json`）、休眠想法唤醒与 `A × B` 组合变异、能力拓扑图与 8 个拓展算子、8 种领域 Profile、插件化 `custom_scanners`（JSON/JSONL）与 `custom_evaluators`（数值指标 + delta，禁用 `shell=True`）、可选 Portfolio 探索槽位、自评零方差坍缩检测（防全打 4 分虚高校准）、一键 `round-start`、`backlog-archive`、跨语言与 AST 化 `mine`（不再自引用硬编码），以及瘦身 60%+、符合 CSO 规范的 `SKILL.md`。
 
 ## 安装
 
@@ -51,7 +51,7 @@ skill 的入口是 [SKILL.md](SKILL.md) —— agent 读取它、运行 `detect-
 - [SKILL.md](SKILL.md) —— agent 遵循的操作契约（设置、轮循环、停止条件、升级上报）。
 - [references/config.md](references/config.md) —— 所有配置项、默认值与命令行旗标。
 - [references/troubleshooting.md](references/troubleshooting.md) —— 症状 → 原因 → 修复。
-- [references/expansion-lenses.md](references/expansion-lenses.md) / [references/wave0-prediction.md](references/wave0-prediction.md) —— Deep Expansion 与目标达成后的方向预测。
+- [references/expansion-lenses.md](references/expansion-lenses.md) / [references/generative-lenses.md](references/generative-lenses.md) / [references/wave0-prediction.md](references/wave0-prediction.md) —— 审校与生成双轨扩展、拓展算子、四权分立与目标达成后的方向预测。
 - [CHANGELOG.md](CHANGELOG.md) —— 发布历史。
 
 ## 开发

@@ -2,6 +2,92 @@
 
 All notable changes to auto-iterate-project are documented here.
 
+## 1.17.0 (2026-12-29)
+
+Divergent & Leap Engine release plus confirmed bug fixes, cross-language mining,
+doc-surface hygiene, and a 60%+ leaner CSO-compliant `SKILL.md`.
+
+### Added (Divergent & Leap Engine)
+
+- **Dual-track expansion**: 8 Generative Lenses (`GENERATIVE_LENSES` in
+  `state.py`, mirrored in `references/generative-lenses.md`) rotate alongside
+  the 16 Audit Lenses; `expansion-record` accepts both tracks and records
+  separate cross-window unions (`lenses_used_all` /
+  `generative_lenses_used_all`).
+- **Four round modes** (`begin-round --mode` / `round-start --mode`):
+  `implement` (default), `spike` (with `--hypothesis` / `--falsify-by`; closing
+  with `--outcome kill` spares `blocked_streak` and logs the falsified idea to
+  `.autopilot/ideas.json`), `simplify` (tracks `net_lines` and warns if net
+  diff > 0), and `user-walk` (`--outcome findings`).
+- **Creative idea pool & `A × B` recombination** (`scripts/autopilot/ideas.py`):
+  `idea-add`, `idea-list`, `idea-resolve`, `idea-recombine`, and dormant
+  `revisit_when` triggers (`completed>=N`, `rounds>=N`, `has_file:path`,
+  `profile:name`) surfaced by `check`.
+- **Capability graph & 8 expansion operators** (`scripts/autopilot/capabilities.py`):
+  `capability-add`, `capability-list`, and `capability-gaps` checking `batch`,
+  `resume`, `configurable`, `preview-undo`, `export-viz`, `error-recovery`,
+  `observability`, and `compose`.
+- **Domain profiles** (`scripts/autopilot/profiles.py`): 8 auto-detected
+  profiles (`python-pkg`, `node-web`, `rust-cli`, `go-service`, `game-project`,
+  `data-ml`, `docs-content`, `generic`) exposed via `profile` and
+  `check.leap.profile`.
+- **Pluggable hooks** (`scripts/autopilot/plugins.py`): `custom_scanners`
+  (JSON/JSONL findings merged into `mine` as `kind: "plugin"`) and
+  `custom_evaluators` (`eval-run` numeric metrics + deltas in
+  `state.eval_metrics`), both parsed via `shlex.split` with `shell=False`.
+- **Portfolio explore slots & non-goals**: opt-in `portfolio` weights
+  (`exploit`/`growth`/`explore`) reserve explore-lane seats; `non_goals` keeps
+  divergent expansion bounded.
+- **Review-signal collapse guard**: `review_signal_health` detects
+  zero-variance self-review rubber-stamping (>85% single score over >=10
+  samples), resets `calibration` to `1.0`, and warns in `check` and
+  retrospectives.
+- **One-shot `round-start` & `backlog-archive`** (`auto_archive_completed`
+  opt-in on `finish`), plus `SCHEMA_VERSION` 7 migration and automatic
+  `commit_shas` binding inside open rounds.
+- **New `commands_leap.py` module** keeping `commands.py` from growing further.
+- **Anti-drift test guards**: AST duplicate-dict-key check across the package
+  and doc-command/flag check against `CLI_SURFACE`.
+
+### Changed
+
+- **Generic, cross-language `miner.py`**: `scan_user_gap` only runs the
+  `autopilot_state` surface check when the target repo ships
+  `scripts/autopilot/surface.py`, adding generic `npm run` / `make` doc-vs-entry
+  probes; `scan_swallowed` adds JS/TS empty `catch {}` and Go ignored errors;
+  `scan_docs_drift` verifies relative markdown links; `scan_markers` parses
+  explicit markdown task markers outside code fences; `scan_test_gap` and
+  `scan_dead_export` use Python AST symbol references instead of raw substring
+  matching; dead `pair` regex code removed from `filter_new_findings`.
+- **`SKILL.md` & `agents/openai.yaml` streamlined**: CSO-compliant
+  `Use when...` trigger description (no workflow shortcut), single-screen loop
+  table, anti-rationalization red-flags table, and historical patch notes moved
+  out of the operating contract (60%+ smaller).
+- **`init` boolean symmetry**: added `--no-allow-uncommitted-changes`,
+  `--no-track-state`, and `--no-push` flags; `CLI_SURFACE` regenerated (49 commands).
+- **Retrospective** now reports `Experiments & simplification` (spikes,
+  simplify net lines, user-walk count, review signal health, latest eval metrics).
+
+### Fixed
+
+- **`worktree_units` / `cancel-round` untracked blind spot**: untracked
+  non-ignored files outside `.autopilot/` now count toward token estimation and
+  zero-work abort checks.
+- **`--commit-sha` validation**: rejects off-branch SHAs and SHAs already
+  attributed to another completed round; supports `--commit-sha auto` and
+  auto-fills from `commit` inside the same round.
+- **`check_view.py` supply-gap gate**: counts only `status == "completed"`
+  rounds instead of `len(history)`.
+- **`state.py` duplicate `"aborted"` label keys**: split into `aborted` and
+  `aborted_rounds` so English history tables no longer show `"aborted rounds"`.
+- **`state.py` strict integer validation**: rejects `bool` for state integer
+  fields and covers `billed_text`, `billed_binary`, and `expansion_wave_seq`.
+- **`dashboard.py` `Host` header check**: returns 403 on non-localhost `Host`
+  headers (DNS-rebinding hardening).
+- **Docs drift**: removed the broken advice to set `allow_uncommitted_changes`
+  via `config-set` from `SKILL.md` and `references/troubleshooting.md`.
+- **Repo hygiene**: removed empty untracked `tests_patch.py`.
+
 ## 1.16.1 (2026-10-23)
 
 Hardening and drift-fix batch on top of 1.16.0: push/stop/crash-recovery

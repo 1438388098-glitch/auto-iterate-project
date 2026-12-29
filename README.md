@@ -2,7 +2,7 @@ English · [简体中文](./README.zh-CN.md)
 
 # Auto Iterate Project
 
-Version 1.16.1 — see [CHANGELOG.md](CHANGELOG.md) for release history.
+Version 1.17.0 — see [CHANGELOG.md](CHANGELOG.md) for release history.
 
 Automatically iterate any git project inside an agent session: analyze the repository, pick the next high-value improvement, implement small changes, verify, commit, and loop until a goal is met or a configured budget (rounds / minutes / tokens / absolute deadline) runs out.
 
@@ -40,7 +40,7 @@ The skill's entry point is [SKILL.md](SKILL.md) — the agent reads it, runs `de
 - **Branch lifecycle**: feature-mode runs reclaim dead `autopilot/*` branches — `init` prunes merged leftovers, `finish` deletes the run branch when already merged, `branch-gc` cleans up after a later merge. Unmerged work is never deleted.
 - **Deterministic helper**: all of the above runs through `scripts/autopilot_state.py` (Python 3.8+, stdlib only), covered by a lean test suite on 3.8–3.13 across Linux and Windows (`--smoke` for a ~1-minute, machine-dependent fast-class round-loop check).
 - **Observation dashboard (optional)**: a 127.0.0.1-only read-only web panel that opens when a run starts — an evolution tree (domain → module → file) beside a per-round card stream, with replay. The tree is seeded at init by a full project scan (state.project_map: the whole skeleton, per-module file counts) and rounds overlay activity on it; the token stat is a change-equivalent proxy, not LLM usage. Pure stdlib; the loop never depends on it (`dashboard --stop` shuts it down).
-- **Forward growth (1.16)**: four mechanisms — a deterministic new-direction supply path (the `user-gap` scanner, mine's 8th and the only one yielding `feature`-type supply from facts: documented-but-missing commands/flags and roadmap items), two visibility instruments (per-round type snapshots with a "patching, not growing" warning, plus a retrospective origin settlement by observed/expansion/predicted), one opt-in prediction ratchet (default off — a proven hit rate escalates the predicted quota 1→2→3; with it off the decision layer is unchanged), and an external field-test ledger (`field-test-record`) for unattended runs against other repos.
+- **Divergent & Leap Engine (1.17)**: dual-track expansion (16 Audit + 8 Generative lenses), `implement`/`spike`/`simplify`/`user-walk` round modes (`kill` spares `blocked_streak` and persists to `ideas.json`), dormant idea triggers & `A × B` recombination, capability graph with 8 orthogonal expansion operators, 8 domain profiles, pluggable `custom_scanners` (JSON/JSONL) and `custom_evaluators` (numeric metrics + deltas, `shell=False`), opt-in portfolio explore slots, review-signal collapse guard (auto-resets rubber-stamped calibration), `round-start`, `backlog-archive`, cross-language `mine` (AST Python checks, JS/TS/Go swallowed errors, generic README gaps), and a 60%+ leaner CSO-compliant `SKILL.md`.
 
 ## Install
 
@@ -51,7 +51,7 @@ Copy (or link) the folder into your agent's skills directory — for example `~/
 - [SKILL.md](SKILL.md) — the operating contract the agent follows (setup, round loop, stop conditions, escalation).
 - [references/config.md](references/config.md) — every config field, default, and command flag.
 - [references/troubleshooting.md](references/troubleshooting.md) — symptom → cause → fix.
-- [references/expansion-lenses.md](references/expansion-lenses.md) / [references/wave0-prediction.md](references/wave0-prediction.md) — Deep Expansion and post-goal direction prediction.
+- [references/expansion-lenses.md](references/expansion-lenses.md) / [references/generative-lenses.md](references/generative-lenses.md) / [references/wave0-prediction.md](references/wave0-prediction.md) — Audit & Generative Deep Expansion, operators, four-role separation, and post-goal direction prediction.
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 
 ## Development

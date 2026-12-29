@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit + integration tests for autopilot_state.py (uses throwaway git repos)."""
 
+import ast
 import json
 import os
 import py_compile
@@ -466,7 +467,7 @@ class RoundFlowTests(RepoTest):
         state_path.write_text(json.dumps(old), encoding="utf-8")
         result = self.run_state("read")
         data = json.loads(result.stdout)
-        self.assertEqual(data["schema"], 6)
+        self.assertEqual(data["schema"], 7)
         self.assertIn("origin_branch", data)
 
 
@@ -2808,6 +2809,11 @@ class UserGapScannerTests(RepoTest):
             self.assertIn(key, miner._candidate_dedup_keys(fields), label)
 
     def test_user_gap_detects_missing_command_and_flag(self):
+        # 1.17: autopilot_state CLI surface probe runs ONLY on repos shipping
+        # scripts/autopilot/surface.py so unrelated repos never get false alerts.
+        surface_dir = self.repo / "scripts" / "autopilot"
+        surface_dir.mkdir(parents=True, exist_ok=True)
+        (surface_dir / "surface.py").write_text("# marker\n", encoding="utf-8")
         (self.repo / "README.md").write_text(
             "# Demo\n\n" + self.T + "py -3 scripts/autopilot_state.py frobnicate" + self.T
             + " and " + self.T + "autopilot_state.py mine --nope-flag" + self.T + "\n",
@@ -3998,7 +4004,7 @@ class PredictedHardeningTests(RepoTest):
         state.pop("goal_seeds", None)
         state_path.write_text(json.dumps(state), encoding="utf-8")
         self.run_state("read")
-        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["schema"], 6)
+        self.assertEqual(json.loads(state_path.read_text(encoding="utf-8"))["schema"], 7)
         self.assertIn("state-migrate", (self.repo / ".autopilot" / "log.jsonl").read_text(encoding="utf-8"))
         result = self.run_state("push", "--json")
         self.assertNotEqual(result.returncode, 0)
@@ -5080,9 +5086,16 @@ class ContractTests(RepoTest):
                 "continue", "stop_reason", "warnings", "goals_met", "goals_unverified",
                 "phase", "next_verify_round", "next_commit_round", "next_checkpoint_round",
                 "backlog", "type_stats_drift", "action_hint", "selected_count", "selected_empty_reason",
-                "wave_no", "lenses_used", "lenses_unused", "analysis", "mining",
+                "wave_no", "lenses_used", "lenses_unused", "leap", "analysis", "mining",
                 "blocked_streak", "budget", "expansion_budget",
                 "round_progress", "aborted_rounds",
+            },
+        )
+        self.assertEqual(
+            set(data["leap"]),
+            {
+                "profile", "generative_lenses_used", "generative_lenses_unused",
+                "review_health", "ideas_due", "experiments",
             },
         )
         self.assertEqual(
@@ -7006,6 +7019,404 @@ def main(argv):
         return _run_smoke()
     unittest.main(argv=[sys.argv[0]] + rest)
     return 0
+
+
+class DivergentLeapTests(RepoTest):
+    """1.17 Divergent & Leap Engine plus P1/P2 bug-fix regressions."""
+
+    def test_generative_lens_catalog_matches_constant(self):
+        catalog = []
+        doc = Path(__file__).resolve().parent.parent / "references" / "generative-lenses.md"
+        for line in doc.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\| ([a-z0-9-]+) \|", line.strip())
+            if m:
+                catalog.append(m.group(1))
+        from autopilot import state as ap_state
+        self.assertTrue(catalog)
+        self.assertEqual(catalog, list(ap_state.GENERATIVE_LENSES))
+
+    def test_dual_track_expansion_record_and_check_leap(self):
+        self.run_state("init")
+        res = self.run_state(
+            "expansion-record", "--lens", "docs", "--lens", "user-journey",
+            "--findings", "4", "--applied", "2",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(self.run_state("check", "--brief").stdout)
+        self.assertIn("docs", data["lenses_used"])
+        self.assertNotIn("user-journey", data["lenses_used"])
+        self.assertIn("user-journey", data["leap"]["generative_lenses_used"])
+        self.assertNotIn("user-journey", data["leap"]["generative_lenses_unused"])
+
+    def test_untracked_file_counts_in_worktree_and_prevents_fake_abort(self):
+        self.run_state("init")
+        self.run_state("begin-round", "--title", "new file", "--reason", "test")
+        (self.repo / "brand_new.py").write_text("x = 1\ny = 2\nz = 3\n", encoding="utf-8")
+        from autopilot import io as ap_io
+        text_lines, binary = ap_io.worktree_units(self.repo)
+        self.assertEqual((text_lines, binary), (3, 0))
+        res = self.run_state("cancel-round", "--reason", "stop after work")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        st = self.read_json("state.json")
+        self.assertEqual(st["history"][-1]["status"], "cancelled")
+        self.assertEqual(st["cancelled_rounds"], 1)
+
+    def test_commit_sha_autobind_and_duplicate_and_offbranch_refused(self):
+        self.run_state("init", "--branch-mode", "feature")
+        self.run_state("begin-round", "--title", "r1", "--reason", "first")
+        self.add_file("one.py", "a = 1\n")
+        c1 = self.run_state("commit", "--summary", "one", "--json")
+        self.assertEqual(c1.returncode, 0, c1.stderr)
+        sha1 = json.loads(c1.stdout)["commit_sha"]
+        # Omit --commit-sha: auto-fills from current_round.commit_shas!
+        done1 = self.run_state("complete-round", "--summary", "r1 done", "--json")
+        self.assertEqual(done1.returncode, 0, done1.stderr)
+        self.assertEqual(json.loads(done1.stdout)["commit_sha"], sha1)
+
+        # Round 2 reusing round 1 SHA must be refused.
+        self.run_state("begin-round", "--title", "r2", "--reason", "second")
+        dup = self.run_state("complete-round", "--summary", "dup", "--commit-sha", sha1)
+        self.assertNotEqual(dup.returncode, 0)
+        self.assertIn("already recorded", dup.stderr)
+
+        # Off-branch commit SHA must be refused.
+        run_branch = self.read_json("state.json")["branch"]
+        self.git("checkout", "-b", "side-branch", "HEAD~1")
+        (self.repo / "side.txt").write_text("side\n", encoding="utf-8")
+        self.git("add", "side.txt")
+        self.git("commit", "-m", "side")
+        side_sha = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("checkout", run_branch)
+        off = self.run_state("complete-round", "--summary", "off", "--commit-sha", side_sha)
+        self.assertNotEqual(off.returncode, 0)
+        self.assertIn("not an ancestor of HEAD", off.stderr)
+
+    def test_strict_int_rejects_bool_in_state(self):
+        self.run_state("init")
+        state_path = self.repo / ".autopilot" / "state.json"
+        for field in ("round", "billed_text", "expansion_wave_seq"):
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            st[field] = True
+            state_path.write_text(json.dumps(st), encoding="utf-8")
+            res = self.run_state("read")
+            self.assertNotEqual(res.returncode, 0, field)
+            self.assertIn("must be a number", res.stderr)
+
+    def test_supply_gap_counts_completed_only(self):
+        self.run_state("init")
+        self.run_state("backlog-add", "--title", "bug", "--reason", "r", "--type", "bugfix", "--value", "4", "--effort", "1")
+        state_path = self.repo / ".autopilot" / "state.json"
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        # 7 aborted + 2 completed (< 8 completed): supply-gap warning must NOT fire.
+        st["history"] = [{"round": i, "status": "aborted"} for i in range(1, 8)] + [
+            {"round": 8, "status": "completed", "candidate_types": ["bugfix"]},
+            {"round": 9, "status": "completed", "candidate_types": ["bugfix"]},
+        ]
+        state_path.write_text(json.dumps(st), encoding="utf-8")
+        data = json.loads(self.run_state("check", "--brief").stdout)
+        self.assertFalse(any("patching, not growing" in w or "修补而非生长" in w for w in data["warnings"]))
+
+    def test_status_labels_no_duplicate_aborted_key_en_report(self):
+        self.run_state("init", "--report-lang", "en")
+        self.run_state("begin-round", "--title", "noop", "--reason", "probe")
+        self.run_state("cancel-round", "--reason", "abort me")
+        md = self.run_state("report", "--lang", "en").stdout
+        self.assertIn("| aborted | noop |", md)
+        self.assertNotIn("| aborted rounds | noop |", md)
+        self.assertIn("- aborted rounds: 1", md)
+
+    def test_dashboard_host_header_blocks_dns_rebinding(self):
+        import urllib.error
+        import urllib.request
+        from autopilot import dashboard as ap_dash
+        self.run_state("init")
+        server, port = ap_dash.start_in_thread(self.repo)
+        try:
+            # Localhost succeeds.
+            with urllib.request.urlopen("http://127.0.0.1:{}/api/snapshot".format(port), timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+            # Foreign Host header gets 403.
+            req = urllib.request.Request(
+                "http://127.0.0.1:{}/api/snapshot".format(port),
+                headers={"Host": "evil.example.com"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(ctx.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_review_signal_collapse_resets_calibration_and_warns(self):
+        from autopilot import state as ap_state
+        self.run_state("init")
+        backlog = {
+            "next_id": 13,
+            "candidates": [
+                {"id": "candidate-{:03d}".format(i), "title": "t", "type": "bugfix",
+                 "value": 3, "effort": 2, "status": "completed", "review_score": 4}
+                for i in range(1, 13)
+            ],
+        }
+        health = ap_state.review_signal_health(backlog)
+        self.assertTrue(health["collapsed"])
+        self.assertEqual(health["dominant_score"], 4)
+        stats = ap_state.compute_type_stats(backlog)
+        self.assertEqual(stats["bugfix"]["calibration"], 1.0)
+        (self.repo / ".autopilot" / "backlog.json").write_text(json.dumps(backlog), encoding="utf-8")
+        check = json.loads(self.run_state("check", "--brief").stdout)
+        self.assertTrue(check["leap"]["review_health"]["collapsed"])
+        self.assertTrue(any("坍缩" in w or "collapsed" in w.lower() for w in check["warnings"]))
+
+    def test_portfolio_reserves_explore_slot(self):
+        from autopilot import state as ap_state
+        backlog = {
+            "next_id": 5,
+            "candidates": [
+                {"id": "candidate-001", "title": "safe1", "type": "bugfix", "value": 5, "effort": 1, "risk": 1, "status": "pending", "origin": "observed"},
+                {"id": "candidate-002", "title": "safe2", "type": "test", "value": 5, "effort": 1, "risk": 1, "status": "pending", "origin": "observed"},
+                {"id": "candidate-003", "title": "safe3", "type": "docs", "value": 5, "effort": 1, "risk": 1, "status": "pending", "origin": "observed"},
+                {"id": "candidate-004", "title": "bold", "type": "feature", "value": 3, "effort": 5, "risk": 5, "status": "pending", "origin": "observed", "lane": "explore"},
+            ],
+        }
+        plain = ap_state.rank_candidates(backlog, {"candidates_per_round": 2, "portfolio": None})
+        self.assertFalse(next(e for e in plain if e["id"] == "candidate-004")["selected"])
+        with_port = ap_state.rank_candidates(
+            backlog, {"candidates_per_round": 2, "portfolio": {"exploit": 0.5, "growth": 0.0, "explore": 0.5}}
+        )
+        self.assertTrue(next(e for e in with_port if e["id"] == "candidate-004")["selected"])
+
+    def test_spike_kill_spares_blocked_streak_and_logs_killed_idea(self):
+        self.run_state("init", "--max-blocked-in-a-row", "1")
+        op = self.run_state(
+            "round-start", "--mode", "spike", "--title", "Try AST cache",
+            "--hypothesis", "AST cache cuts mine time 5x", "--falsify-by", "gain < 1.5x",
+        )
+        self.assertEqual(op.returncode, 0, op.stderr)
+        done = self.run_state("complete-round", "--outcome", "kill", "--summary", "only 1.1x gain", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["outcome"], "kill")
+        st = self.read_json("state.json")
+        self.assertEqual(st["blocked_rounds"], 0)
+        self.assertEqual(st["experiment_stats"]["spikes_kill"], 1)
+        ideas_data = json.loads(self.run_state("idea-list", "--status", "killed").stdout)
+        self.assertEqual(len(ideas_data["ideas"]), 1)
+        self.assertEqual(ideas_data["ideas"][0]["title"], "Try AST cache")
+
+    def test_simplify_and_user_walk_modes(self):
+        self.add_file("big.py", "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n")
+        self.git("commit", "-q", "-m", "add big")
+        self.run_state("init")
+        op = self.run_state("round-start", "--mode", "simplify", "--title", "Shrink big.py")
+        self.assertEqual(op.returncode, 0, op.stderr)
+        (self.repo / "big.py").write_text("a = 1\n", encoding="utf-8")
+        res = self.run_state("complete-round", "--summary", "removed 4 lines", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        st = self.read_json("state.json")
+        self.assertEqual(st["experiment_stats"]["simplify_rounds"], 1)
+        self.assertEqual(st["experiment_stats"]["simplify_net_lines"], -4)
+
+        op2 = self.run_state("round-start", "--mode", "user-walk", "--title", "First-run walk")
+        self.assertEqual(op2.returncode, 0, op2.stderr)
+        res2 = self.run_state("complete-round", "--summary", "logged 2 friction points", "--json")
+        self.assertEqual(res2.returncode, 0, res2.stderr + res2.stdout)
+        self.assertEqual(json.loads(res2.stdout)["outcome"], "findings")
+        self.assertEqual(self.read_json("state.json")["experiment_stats"]["user_walk_rounds"], 1)
+
+    def test_ideas_crud_dormant_trigger_and_recombine(self):
+        self.run_state("init")
+        add = self.run_state(
+            "idea-add", "--title", "Batch export", "--why", "saves clicks",
+            "--falsify-by", "nobody exports >1", "--status", "dormant",
+            "--revisit-when", "has_file:trigger.flag", "--json",
+        )
+        self.assertEqual(add.returncode, 0, add.stderr)
+        idea_id = json.loads(add.stdout)["idea"]["id"]
+        check_before = json.loads(self.run_state("check", "--brief").stdout)
+        self.assertEqual(check_before["leap"]["ideas_due"], [])
+        (self.repo / "trigger.flag").write_text("ok\n", encoding="utf-8")
+        check_after = json.loads(self.run_state("check", "--brief").stdout)
+        self.assertEqual([i["id"] for i in check_after["leap"]["ideas_due"]], [idea_id])
+        self.run_state("idea-resolve", "--id", idea_id, "--status", "open", "--reason", "triggered")
+        self.assertEqual(json.loads(self.run_state("idea-list", "--status", "open").stdout)["summary"]["open"], 1)
+
+        self.run_state("capability-add", "--name", "Mine", "--domain", "supply", "--operators", "batch")
+        self.run_state("capability-add", "--name", "Report", "--domain", "output", "--operators", "export-viz")
+        pairs = json.loads(self.run_state("idea-recombine", "--limit", "2").stdout)["pairs"]
+        self.assertGreaterEqual(len(pairs), 1)
+        gaps = json.loads(self.run_state("capability-gaps", "--limit", "5").stdout)["gaps"]
+        self.assertTrue(any(g["operator"] == "resume" for g in gaps))
+
+    def test_profile_detection_and_command(self):
+        from autopilot import profiles as ap_profiles
+        (self.repo / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+        self.assertEqual(ap_profiles.detect_profile(self.repo)[0], "node-web")
+        (self.repo / "package.json").unlink()
+        (self.repo / "Cargo.toml").write_text('[package]\nname="x"\n', encoding="utf-8")
+        self.assertEqual(ap_profiles.detect_profile(self.repo)[0], "rust-cli")
+        (self.repo / "Cargo.toml").unlink()
+        (self.repo / "go.mod").write_text("module example.com/x\n", encoding="utf-8")
+        self.assertEqual(ap_profiles.detect_profile(self.repo)[0], "go-service")
+        (self.repo / "go.mod").unlink()
+        (self.repo / "project.godot").write_text("", encoding="utf-8")
+        self.assertEqual(ap_profiles.detect_profile(self.repo)[0], "game-project")
+        self.run_state("init")
+        prof = json.loads(self.run_state("profile").stdout)
+        self.assertEqual(prof["name"], "game-project")
+
+    def test_custom_scanners_and_evaluators_no_shell(self):
+        scanner = self.repo / "scan_plugin.py"
+        scanner.write_text(
+            "import json\n"
+            "print(json.dumps({'title':'Plugin gap','reason':'r','evidence':'scan:1','type':'feature','value':4,'effort':2}))\n",
+            encoding="utf-8",
+        )
+        evaluator = self.repo / "eval_plugin.py"
+        evaluator.write_text(
+            "import json, pathlib\n"
+            "v = 80.0 if not pathlib.Path('step2').exists() else 85.5\n"
+            "print(json.dumps({'coverage': v, 'bad': True}))\n",
+            encoding="utf-8",
+        )
+        self.add_file("scan_plugin.py", scanner.read_text(encoding="utf-8"))
+        self.add_file("eval_plugin.py", evaluator.read_text(encoding="utf-8"))
+        self.git("commit", "-q", "-m", "add plugins")
+        py_exe = sys.executable.replace("\\", "/")
+        init_res = self.run_state(
+            "init",
+            "--custom-scanner", "{} scan_plugin.py".format(py_exe),
+            "--custom-evaluator", "{} eval_plugin.py".format(py_exe),
+        )
+        self.assertEqual(init_res.returncode, 0, init_res.stderr)
+        mine_raw = self.run_state("mine", "--apply", "--json")
+        self.assertEqual(mine_raw.returncode, 0, mine_raw.stderr + mine_raw.stdout)
+        mine_res = json.loads(mine_raw.stdout)
+        self.assertEqual(mine_res["by_kind"].get("plugin"), 1)
+        eval1 = json.loads(self.run_state("eval-run", "--json").stdout)
+        self.assertEqual(eval1["metrics"], {"coverage": 80.0})
+        (self.repo / "step2").write_text("1\n", encoding="utf-8")
+        eval2 = json.loads(self.run_state("eval-run", "--json").stdout)
+        self.assertEqual(eval2["deltas"], {"coverage": 5.5})
+        # Shell metacharacters must never execute (shell=False).
+        from autopilot import plugins as ap_plugins
+        _, warns = ap_plugins.run_custom_evaluators(self.repo, ["echo hi && touch pwned.txt"])
+        self.assertFalse((self.repo / "pwned.txt").exists())
+
+    def test_backlog_archive_and_auto_archive_on_finish(self):
+        self.run_state("init", "--auto-archive-completed", "--max-rounds", "1")
+        self.run_state("backlog-add", "--title", "done item", "--reason", "r", "--value", "4", "--effort", "1")
+        self.run_state("backlog-add", "--title", "pending item", "--reason", "r", "--value", "3", "--effort", "2")
+        self.run_state("begin-round", "--title", "r1", "--reason", "r", "--candidate-id", "candidate-001")
+        self.run_state("complete-round", "--summary", "ok")
+        self.run_state("finish", "--reason", "max rounds")
+        backlog = self.read_json("backlog.json")
+        self.assertEqual([c["id"] for c in backlog["candidates"]], ["candidate-002"])
+        self.assertEqual(backlog["archived_count"], 1)
+        self.assertTrue(list((self.repo / ".autopilot" / "archive").glob("backlog-*.json")))
+
+    def test_round_start_one_shot_and_non_goals(self):
+        self.run_state("init", "--non-goal", "No blockchain")
+        self.run_state("backlog-add", "--title", "real work", "--reason", "r", "--value", "4", "--effort", "1")
+        prep = json.loads(self.run_state("round-prep").stdout)
+        self.assertEqual(prep["non_goals"], ["No blockchain"])
+        started = self.run_state("round-start", "--json")
+        self.assertEqual(started.returncode, 0, started.stderr)
+        self.assertEqual(json.loads(started.stdout)["round"]["candidate_ids"], ["candidate-001"])
+
+    def test_miner_generic_user_gap_multilang_and_ast(self):
+        from autopilot import miner
+        # Non-autopilot repo must NOT fire autopilot_state command gap.
+        (self.repo / "README.md").write_text(
+            "# WebApp\n\n`autopilot_state.py nonexistent`\n\n"
+            "Run `npm run deploy` and `make release`.\n\n"
+            "See [missing](./docs/missing-page.md).\n\n"
+            "TODO: finish installation guide\n",
+            encoding="utf-8",
+        )
+        (self.repo / "package.json").write_text('{"scripts":{"test":"echo ok"}}\n', encoding="utf-8")
+        (self.repo / "Makefile").write_text("build:\n\techo build\n", encoding="utf-8")
+        (self.repo / "app.js").write_text("try { f(); } catch (e) {}\n", encoding="utf-8")
+        (self.repo / "svc.go").write_text("package main\nfunc f() { _ = err }\n", encoding="utf-8")
+        # Python AST: mention `secret_helper` ONLY in a test comment/string!
+        (self.repo / "lib.py").write_text("def secret_helper():\n    return 1\n", encoding="utf-8")
+        tests_dir = self.repo / "tests"
+        tests_dir.mkdir(exist_ok=True)
+        (tests_dir / "test_lib.py").write_text("# covers secret_helper in comment only\nx = 'secret_helper'\n", encoding="utf-8")
+
+        ug = [f["title"] for f in miner.scan_user_gap(str(self.repo))]
+        self.assertFalse(any("nonexistent" in t for t in ug), ug)
+        self.assertTrue(any("npm run deploy" in t for t in ug), ug)
+        self.assertTrue(any("make release" in t for t in ug), ug)
+
+        sw = [f["file"] for f in miner.scan_swallowed(str(self.repo))]
+        self.assertIn("app.js", sw)
+        self.assertIn("svc.go", sw)
+
+        dd = [f["title"] for f in miner.scan_docs_drift(str(self.repo))]
+        self.assertTrue(any("missing-page.md" in t for t in dd), dd)
+
+        mk = [f["suggested_type"] for f in miner.scan_markers(str(self.repo)) if f["file"] == "README.md"]
+        self.assertEqual(mk, ["docs"])
+
+        tg = [f["title"] for f in miner.scan_test_gap(str(self.repo))]
+        self.assertTrue(any("secret_helper" in t for t in tg), tg)
+
+
+class AntiDriftGuardsTests(unittest.TestCase):
+    """Permanent static guards against duplicate dict keys and doc-CLI drift."""
+
+    def test_no_duplicate_dict_keys_in_package(self):
+        pkg_dir = Path(autopilot.__file__).resolve().parent
+        duplicates = []
+        for path in sorted(pkg_dir.glob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Dict):
+                    continue
+                seen = set()
+                for key in node.keys:
+                    if isinstance(key, ast.Constant) and key.value is not None:
+                        marker = (type(key.value), key.value)
+                        if marker in seen:
+                            duplicates.append("{}:{}: {}".format(path.name, node.lineno, key.value))
+                        seen.add(marker)
+        self.assertEqual(duplicates, [])
+
+    def test_docs_cli_flags_exist_in_surface(self):
+        from autopilot import surface as ap_surface
+        repo_root = Path(__file__).resolve().parent.parent
+        docs = [repo_root / "SKILL.md"] + sorted((repo_root / "references").glob("*.md"))
+        unknown = []
+        for doc in docs:
+            text = doc.read_text(encoding="utf-8")
+            for match in re.finditer(r"autopilot_state\.py[ \t]+([a-z][a-z0-9-]*)([^\n`|]*)", text):
+                cmd = match.group(1)
+                if cmd not in ap_surface.CLI_SURFACE:
+                    unknown.append("{}: unknown command {}".format(doc.name, cmd))
+                    continue
+                allowed = set(ap_surface.CLI_SURFACE[cmd])
+                for flag in re.findall(r"--[a-z][a-z0-9-]*", match.group(2)):
+                    if flag not in allowed and "--clear-" not in flag:
+                        unknown.append("{}: {} {}".format(doc.name, cmd, flag))
+            for match in re.finditer(r"\bconfig-set\s+(--[a-z][a-z0-9-]*)", text):
+                flag = match.group(1)
+                if flag not in ap_surface.CLI_SURFACE["config-set"]:
+                    unknown.append("{}: config-set {}".format(doc.name, flag))
+        self.assertEqual(unknown, [])
+
+    def test_python38_syntax_floor(self):
+        pkg_dir = Path(autopilot.__file__).resolve().parent
+        bad = []
+        for path in sorted(pkg_dir.glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            for pat in (r"\.removeprefix\(", r"\.removesuffix\("):
+                if re.search(pat, text):
+                    bad.append("{}: {}".format(path.name, pat))
+            tree = ast.parse(text, filename=str(path))
+            for node in ast.walk(tree):
+                if node.__class__.__name__ == "Match":
+                    bad.append("{}:{}: match/case syntax".format(path.name, node.lineno))
+        self.assertEqual(bad, [])
 
 
 if __name__ == "__main__":

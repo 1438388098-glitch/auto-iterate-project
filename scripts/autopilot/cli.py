@@ -7,7 +7,7 @@ import argparse
 import io
 import sys
 
-from . import agent, commands, miner, state
+from . import agent, commands, commands_leap, miner, state
 
 
 def _force_utf8_stdio():
@@ -55,12 +55,20 @@ def build_parser():
     init_parser.add_argument("--max-tokens", type=int, default=None)
     init_parser.add_argument("--max-round-scope", type=int, default=None)
     init_parser.add_argument("--branch-mode", choices=["current", "feature"], default=None)
-    init_parser.add_argument("--allow-uncommitted-changes", action="store_true")
-    init_parser.add_argument("--track-state", action="store_true")
+    init_allow_group = init_parser.add_mutually_exclusive_group()
+    init_allow_group.add_argument("--allow-uncommitted-changes", dest="allow_uncommitted_changes",
+                                  action="store_true", default=False)
+    init_allow_group.add_argument("--no-allow-uncommitted-changes", dest="allow_uncommitted_changes",
+                                  action="store_false", default=False)
+    init_track_group = init_parser.add_mutually_exclusive_group()
+    init_track_group.add_argument("--track-state", dest="track_state", action="store_true", default=False)
+    init_track_group.add_argument("--no-track-state", dest="track_state", action="store_false", default=False)
     init_parser.add_argument("--check-commands", action="append", default=None)
     init_parser.add_argument("--smoke-commands", action="append", default=None)
     init_parser.add_argument("--max-expansion-waves", dest="max_expansion_waves", type=int, default=None)
-    init_parser.add_argument("--push", action="store_true")
+    init_push_group = init_parser.add_mutually_exclusive_group()
+    init_push_group.add_argument("--push", dest="push", action="store_true", default=False)
+    init_push_group.add_argument("--no-push", dest="push", action="store_false", default=False)
     init_parser.add_argument("--commit-message-prefix", default=None)
     init_parser.add_argument("--retries-per-round", type=int, default=None)
     init_parser.add_argument("--candidates-per-round", type=int, default=None, help="Backlog candidates to work per round (default 4)")
@@ -107,6 +115,25 @@ def build_parser():
                              help="Anti-noise quota: at most this many predicted-origin candidates per recommended round (default 1; null disables)")
     init_parser.add_argument("--max-expansion-per-round", type=int, default=None,
                              help="Quota for expansion-origin candidates per recommended round (default null = uncapped; expansion work already passed the main agent's value gate)")
+    init_parser.add_argument("--profile", default=None,
+                             choices=["auto", "python-pkg", "node-web", "rust-cli", "go-service",
+                                      "game-project", "data-ml", "docs-content", "generic"],
+                             help="Domain profile for tailored lenses and hints (default auto)")
+    init_parser.add_argument("--non-goal", dest="non_goals", action="append", default=None,
+                             help="Explicit non-goal to constrain creative expansion (repeatable)")
+    init_parser.add_argument("--portfolio", default=None,
+                             help="Portfolio lane weights as JSON or 'exploit,growth,explore' (e.g. '0.7,0.2,0.1')")
+    init_parser.add_argument("--custom-scanner", dest="custom_scanners", action="append", default=None,
+                             help="Custom scanner command emitting JSON/JSONL findings (no shell=True; repeatable)")
+    init_parser.add_argument("--custom-evaluator", dest="custom_evaluators", action="append", default=None,
+                             help="Custom evaluator command emitting JSON numeric metrics (no shell=True; repeatable)")
+    init_arch_group = init_parser.add_mutually_exclusive_group()
+    init_arch_group.add_argument("--auto-archive-completed", dest="auto_archive_completed",
+                                 action="store_true", default=None,
+                                 help="Archive completed/blocked backlog items on finish")
+    init_arch_group.add_argument("--no-auto-archive-completed", dest="auto_archive_completed",
+                                 action="store_false", default=None,
+                                 help="Keep completed/blocked backlog items in backlog.json on finish (default)")
     init_parser.add_argument("--allow-path", action="append", default=None, help="Glob of paths allowed in commits (repeatable)")
     init_parser.add_argument("--deny-path", action="append", default=None, help="Glob of paths never allowed in commits (repeatable)")
     init_parser.add_argument("--report-lang", choices=["zh", "en"], default=None)
@@ -141,6 +168,12 @@ def build_parser():
     begin_parser.add_argument("--reason", required=True)
     begin_parser.add_argument("--candidate-id", action="append", default=None,
                              help="Backlog candidate id for this round (repeatable for multi-candidate rounds)")
+    begin_parser.add_argument("--mode", choices=list(state.ROUND_MODES), default=None,
+                             help="Round mode: implement (default) | spike | simplify | user-walk")
+    begin_parser.add_argument("--hypothesis", default=None,
+                             help="Falsifiable hypothesis card (recommended for spike rounds)")
+    begin_parser.add_argument("--falsify-by", dest="falsify_by", default=None,
+                             help="Minimal criterion that falsifies the hypothesis")
     add_json(begin_parser)
     add_dry_run(begin_parser)
     begin_parser.set_defaults(func=commands.cmd_begin_round)
@@ -150,7 +183,9 @@ def build_parser():
     complete_parser.add_argument("--title")
     complete_parser.add_argument("--summary", required=True)
     complete_parser.add_argument("--commit-sha", default=None,
-                                 help="Commit SHA recorded by the commit command (omit when deferring commits in batched mode)")
+                                 help="Commit SHA recorded by the commit command (or 'auto'; auto-filled when commit ran inside this round)")
+    complete_parser.add_argument("--outcome", choices=list(state.ROUND_OUTCOMES), default=None,
+                                 help="Round outcome: completed (default) | adopt | kill | pivot | findings (spike kill does not count blocked)")
     complete_parser.add_argument("--tokens", type=int, default=None)
     complete_parser.add_argument("--review-score", type=int, default=None,
                                  help="Self-review score 1-5 (required when config review_threshold is set)")
@@ -427,6 +462,33 @@ def build_parser():
                                    help="Remove all verification commands")
     config_set_parser.add_argument("--report-lang", dest="report_lang", choices=["zh", "en"],
                                    help="Language for phase reports and check warnings")
+    config_set_parser.add_argument("--profile", dest="profile",
+                                   choices=["auto", "python-pkg", "node-web", "rust-cli", "go-service",
+                                            "game-project", "data-ml", "docs-content", "generic"],
+                                   help="Domain profile for tailored lenses and hints")
+    config_set_parser.add_argument("--portfolio", dest="portfolio", default=None,
+                                   help="Portfolio weights JSON or 'exploit,growth,explore' (e.g. '0.7,0.2,0.1')")
+    config_set_parser.add_argument("--clear-portfolio", dest="clear_portfolio", action="store_true", default=False,
+                                   help="Disable portfolio exploration slot reservation")
+    config_set_parser.add_argument("--non-goal", dest="non_goals", action="append", default=None,
+                                   help="Non-goal constraint (repeatable; replaces previous list)")
+    config_set_parser.add_argument("--clear-non-goals", dest="clear_non_goals", action="store_true", default=False,
+                                   help="Clear all configured non-goals")
+    config_set_parser.add_argument("--custom-scanner", dest="custom_scanners", action="append", default=None,
+                                   help="Custom scanner command emitting JSON/JSONL findings (repeatable; replaces previous list)")
+    config_set_parser.add_argument("--clear-custom-scanners", dest="clear_custom_scanners", action="store_true", default=False,
+                                   help="Remove all custom scanners")
+    config_set_parser.add_argument("--custom-evaluator", dest="custom_evaluators", action="append", default=None,
+                                   help="Custom evaluator command emitting JSON numeric metrics (repeatable; replaces previous list)")
+    config_set_parser.add_argument("--clear-custom-evaluators", dest="clear_custom_evaluators", action="store_true", default=False,
+                                   help="Remove all custom evaluators")
+    arch_set_group = config_set_parser.add_mutually_exclusive_group()
+    arch_set_group.add_argument("--auto-archive-completed", dest="auto_archive_completed",
+                                action="store_true", default=None,
+                                help="Archive completed/blocked backlog items on finish")
+    arch_set_group.add_argument("--no-auto-archive-completed", dest="auto_archive_completed",
+                                action="store_false", default=None,
+                                help="Keep completed/blocked items in backlog.json on finish")
     add_json(config_set_parser)
     add_dry_run(config_set_parser)
     config_set_parser.set_defaults(func=commands.cmd_config_set)
@@ -437,7 +499,7 @@ def build_parser():
     )
     expansion_record_parser.add_argument("--repo", default=".")
     expansion_record_parser.add_argument("--lens", action="append", required=True,
-                                         help="Lens used by this wave (repeatable; must be one of the EXPANSION_LENSES)")
+                                         help="Lens used by this wave (repeatable; audit EXPANSION_LENSES or generative GENERATIVE_LENSES)")
     expansion_record_parser.add_argument("--findings", type=int, default=None,
                                          help="Candidates this wave's lenses proposed (optional yield stat, "
                                               "same vocabulary as mine — makes lens waves comparable with mining runs)")
@@ -483,6 +545,8 @@ def build_parser():
                                     help="Candidate id that must be completed first (repeatable)")
     backlog_add_parser.add_argument("--origin", default=None,
                                     help="observed|predicted|expansion (predicted work is score-discounted and quota-limited; default observed, from-seed defaults predicted)")
+    backlog_add_parser.add_argument("--lane", choices=["exploit", "growth", "explore"], default=None,
+                                    help="Optional portfolio lane override (exploit|growth|explore)")
     backlog_add_parser.add_argument("--confidence", type=float, default=None,
                                     help="Belief 0.5-1.0 for predicted/expansion work (default 0.9 with --evidence, 0.75 without); observed is always 1.0")
     backlog_add_parser.add_argument("--based-on", default=None,
@@ -586,6 +650,94 @@ def build_parser():
     detect_parser.add_argument("--repo", default=".")
     detect_parser.add_argument("--home", default=None, help="Override the agent home directory for detection")
     detect_parser.set_defaults(func=agent.cmd_detect_agent)
+
+    # ---- 1.17 Divergent & Leap Engine commands ----
+    profile_parser = subparsers.add_parser("profile", help="Inspect the detected/configured domain profile and lens pack")
+    profile_parser.add_argument("--repo", default=".")
+    profile_parser.set_defaults(func=commands_leap.cmd_profile)
+
+    idea_add_parser = subparsers.add_parser("idea-add", help="Record an idea card or falsified hypothesis in .autopilot/ideas.json")
+    idea_add_parser.add_argument("--repo", default=".")
+    idea_add_parser.add_argument("--title", required=True)
+    idea_add_parser.add_argument("--why", default="")
+    idea_add_parser.add_argument("--falsify-by", dest="falsify_by", default="")
+    idea_add_parser.add_argument("--rollback-cost", dest="rollback_cost", default="low")
+    idea_add_parser.add_argument("--lane", choices=["exploit", "growth", "explore"], default="explore")
+    idea_add_parser.add_argument("--status", choices=["open", "dormant", "killed", "promoted"], default="open")
+    idea_add_parser.add_argument("--revisit-when", dest="revisit_when", default="",
+                                 help="Trigger expression: completed>=N | rounds>=N | has_file:path | profile:name")
+    idea_add_parser.add_argument("--tags", default="", help="Comma-separated tags")
+    idea_add_parser.add_argument("--source", default="manual")
+    add_json(idea_add_parser)
+    add_dry_run(idea_add_parser)
+    idea_add_parser.set_defaults(func=commands_leap.cmd_idea_add)
+
+    idea_list_parser = subparsers.add_parser("idea-list", help="List idea cards and summary counts")
+    idea_list_parser.add_argument("--repo", default=".")
+    idea_list_parser.add_argument("--status", choices=["open", "dormant", "killed", "promoted"], default=None)
+    idea_list_parser.set_defaults(func=commands_leap.cmd_idea_list)
+
+    idea_resolve_parser = subparsers.add_parser("idea-resolve", help="Update an idea card status (dormant/killed/promoted/open)")
+    idea_resolve_parser.add_argument("--repo", default=".")
+    idea_resolve_parser.add_argument("--id", required=True)
+    idea_resolve_parser.add_argument("--status", choices=["open", "dormant", "killed", "promoted"], required=True)
+    idea_resolve_parser.add_argument("--reason", default="")
+    idea_resolve_parser.add_argument("--revisit-when", dest="revisit_when", default=None)
+    add_json(idea_resolve_parser)
+    add_dry_run(idea_resolve_parser)
+    idea_resolve_parser.set_defaults(func=commands_leap.cmd_idea_resolve)
+
+    idea_recombine_parser = subparsers.add_parser("idea-recombine", help="Generate cross-domain A x B recombination prompts")
+    idea_recombine_parser.add_argument("--repo", default=".")
+    idea_recombine_parser.add_argument("--limit", type=int, default=3)
+    idea_recombine_parser.set_defaults(func=commands_leap.cmd_idea_recombine)
+
+    cap_add_parser = subparsers.add_parser("capability-add", help="Add or update a capability node in .autopilot/capabilities.json")
+    cap_add_parser.add_argument("--repo", default=".")
+    cap_add_parser.add_argument("--name", required=True)
+    cap_add_parser.add_argument("--entry", default="")
+    cap_add_parser.add_argument("--domain", default="core")
+    cap_add_parser.add_argument("--maturity", type=int, default=2, help="1 (prototype) to 4 (composable)")
+    cap_add_parser.add_argument("--operators", default="", help="Comma-separated covered expansion operators")
+    cap_add_parser.add_argument("--tags", default="", help="Comma-separated tags")
+    cap_add_parser.add_argument("--connect", action="append", default=None, help="Connected capability id/name (repeatable)")
+    add_json(cap_add_parser)
+    add_dry_run(cap_add_parser)
+    cap_add_parser.set_defaults(func=commands_leap.cmd_capability_add)
+
+    cap_list_parser = subparsers.add_parser("capability-list", help="List tracked capabilities")
+    cap_list_parser.add_argument("--repo", default=".")
+    cap_list_parser.set_defaults(func=commands_leap.cmd_capability_list)
+
+    cap_gaps_parser = subparsers.add_parser("capability-gaps", help="List uncovered expansion operators per capability")
+    cap_gaps_parser.add_argument("--repo", default=".")
+    cap_gaps_parser.add_argument("--operator", action="append", default=None)
+    cap_gaps_parser.add_argument("--limit", type=int, default=20)
+    cap_gaps_parser.set_defaults(func=commands_leap.cmd_capability_gaps)
+
+    eval_parser = subparsers.add_parser("eval-run", help="Run custom_evaluators and record numeric metrics with deltas")
+    eval_parser.add_argument("--repo", default=".")
+    add_json(eval_parser)
+    add_dry_run(eval_parser)
+    eval_parser.set_defaults(func=commands_leap.cmd_eval_run)
+
+    archive_parser = subparsers.add_parser("backlog-archive", help="Archive completed/blocked candidates out of backlog.json")
+    archive_parser.add_argument("--repo", default=".")
+    add_json(archive_parser)
+    add_dry_run(archive_parser)
+    archive_parser.set_defaults(func=commands_leap.cmd_backlog_archive)
+
+    round_start_parser = subparsers.add_parser("round-start", help="One-shot prep + auto-selection + begin-round")
+    round_start_parser.add_argument("--repo", default=".")
+    round_start_parser.add_argument("--title", default=None)
+    round_start_parser.add_argument("--reason", default=None)
+    round_start_parser.add_argument("--mode", choices=list(state.ROUND_MODES), default="implement")
+    round_start_parser.add_argument("--hypothesis", default=None)
+    round_start_parser.add_argument("--falsify-by", dest="falsify_by", default=None)
+    round_start_parser.add_argument("--allow-empty", dest="allow_empty", action="store_true", default=False)
+    add_json(round_start_parser)
+    add_dry_run(round_start_parser)
+    round_start_parser.set_defaults(func=commands_leap.cmd_round_start)
 
     return parser
 
