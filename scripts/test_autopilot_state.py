@@ -1991,7 +1991,12 @@ class LedgerGuardTests(RepoTest):
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
         (home / ".claude").mkdir()
         (home / ".claude" / "CLAUDE.md").write_text("", encoding="utf-8")
-        agent, by = detect_agent(str(self.repo), home=str(home))
+        clean_env = dict(os.environ)
+        for key in ("AUTOPILOT_AGENT", "ANTIGRAVITY", "ANTIGRAVITY_AGENT", "AGY_SESSION", "AGY_ACCOUNT",
+                    "OPENCODE", "CLAUDE_CODE", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CODEX"):
+            clean_env.pop(key, None)
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            agent, by = detect_agent(str(self.repo), home=str(home))
         self.assertEqual(agent, "claude-code")
         self.assertTrue(by.startswith("home:"))
 
@@ -7524,6 +7529,66 @@ class ShuabaoFieldFixTests(RepoTest):
         gm = self.run_state("goal-met", "--goal", "Ship X", "--round", "1")
         self.assertEqual(gm.returncode, 0, gm.stderr)
         self.assertIn("without --next-step", gm.stderr)
+
+    def test_detect_python_prefers_38_plus_and_uses_resolved_path(self):
+        from autopilot import agent as ap_agent
+        seen = []
+
+        def fake_which(name):
+            return {"python": "C:/py36/python.exe", "python3": "C:/py313/python3.exe"}.get(name)
+
+        def fake_run(argv, **kwargs):
+            seen.append(argv[0])
+            res = mock.Mock()
+            res.returncode = 0
+            res.stdout = b"Python 3.6.5\n" if "py36" in argv[0] else b"Python 3.13.12\n"
+            res.stderr = b""
+            return res
+
+        with mock.patch("autopilot.agent.shutil.which", side_effect=fake_which), \
+             mock.patch("autopilot.agent.subprocess.run", side_effect=fake_run):
+            self.assertEqual(ap_agent.detect_python(), "python3")
+        self.assertEqual(seen, ["C:/py36/python.exe", "C:/py313/python3.exe"])
+
+    def test_killed_spike_excluded_from_retro_and_links_from_idea(self):
+        self.run_state("init", "--max-rounds", "1")
+        idea = json.loads(self.run_state("idea-add", "--title", "Try filter", "--json").stdout)["idea"]
+        self.run_state(
+            "backlog-add", "--title", "Spike filter", "--reason", "test",
+            "--type", "perf", "--origin", "expansion", "--from-idea", idea["id"],
+        )
+        op = self.run_state("round-start", "--mode", "spike", "--candidate-id", "candidate-001")
+        self.assertEqual(op.returncode, 0, op.stderr)
+        done = self.run_state("complete-round", "--outcome", "kill", "--summary", "too weak", "--review-score", "3")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        retro = self.run_state("retrospective", "--lang", "en").stdout
+        self.assertNotIn("| perf | 1 |", retro)
+        self.assertIn("kill=1", retro)
+        ideas_data = json.loads(self.run_state("idea-list").stdout)["ideas"]
+        self.assertEqual(len(ideas_data), 1)
+        self.assertEqual(ideas_data[0]["status"], "killed")
+        # Stopped check suppresses batch-size noise and returns selected_count=0.
+        stopped = json.loads(self.run_state("check", "--brief").stdout)
+        self.assertFalse(stopped["continue"])
+        self.assertEqual(stopped["selected_count"], 0)
+        # idea-resolve accepts --notes alias.
+        reopen = self.run_state("idea-resolve", "--id", idea["id"], "--status", "open", "--notes", "re-check")
+        self.assertEqual(reopen.returncode, 0, reopen.stderr)
+
+    def test_review_signal_health_deduplicates_per_round(self):
+        from autopilot import state as ap_state
+        # 10 candidates across only 2 rounds must NOT trigger collapse (2 < 10 rounds).
+        bl = {
+            "next_id": 11,
+            "candidates": [
+                {"id": "c-{}".format(i), "title": "t", "type": "bugfix",
+                 "status": "completed", "round": 1 if i <= 5 else 2, "review_score": 4}
+                for i in range(1, 11)
+            ],
+        }
+        health = ap_state.review_signal_health(bl)
+        self.assertEqual(health["samples"], 2)
+        self.assertFalse(health["collapsed"])
 
 
 if __name__ == "__main__":

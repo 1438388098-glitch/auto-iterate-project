@@ -2,6 +2,57 @@
 
 All notable changes to auto-iterate-project are documented here.
 
+## 1.17.1 (2026-12-29)
+
+Field-test hardening release driven by two live unattended audits (external
+TS/React/Pixi game repo + clean isolated self-iteration subagent).
+
+### Fixed
+
+- **`miner.py` noise & nested-repo pollution**: `_iter_source_files` now uses
+  `git ls-files --cached --others --exclude-standard -z` (honoring `.gitignore`
+  and `.git/info/exclude`), skips nested git repositories, skips minified /
+  hashed JS/CSS bundles, `android|ios/**/assets|public/**`, `preview/shots/`,
+  and `docs/superpowers/reports/`, and excludes pure docs/images/json from
+  churn `hotspot` rankings.
+- **`dashboard_data.py` `project_map` noise**: skips `preview/shots/`,
+  `docs/superpowers/`, `/assets/public/`, and minified files.
+- **Cross-language JS/TS `test-gap`**: `scan_test_gap` now inspects exported
+  symbols in `.ts`/`.tsx`/`.js`/`.jsx` files against `*.test.*`/`*.spec.*`/
+  `__tests__/` instead of returning empty on Node/TS repos.
+- **`agent.py` `detect_python()` & Antigravity detection**: passes the
+  `shutil.which`-resolved executable path to `subprocess.run` (avoiding the
+  Windows `CreateProcess` directory-shadow bug), prefers Python `>= 3.8` over
+  EOL 3.6.x, and detects `antigravity` via environment signals before falling
+  back to home markers.
+- **`profiles.py` web game & real npm scripts**: detects `pixi.js`, `phaser`,
+  `three`, `babylonjs`, `kaplay`, `kaboom`, and `excalibur` as `game-project`,
+  and surfaces only scripts that actually exist in `package.json`.
+- **Killed `spike` settlement accuracy**: `complete-round --outcome kill`
+  stamps `resolution: "killed"` on attached candidates so type and origin
+  settlements exclude falsified spikes from shipped completions; links to
+  `--from-idea` when present (avoiding duplicate idea cards) and warns on
+  `ideas.json` write errors instead of swallowing them.
+- **Honest `origin` & `review_signal_health` accounting**: `backlog-add` now
+  always writes `origin` explicitly (`observed` default), retrospectives report
+  legacy missing origins as `untagged`, and `review_signal_health` deduplicates
+  per round rather than inflating sample counts by batch width.
+- **Stopped-state `check --brief`**: sets `selected_count: 0` and suppresses
+  the "raise `candidates_per_round`" hint once `stop_reason` is reached.
+- **Workflow friction & guardrails**: `begin-round` inherits `--title`/
+  `--reason` from `--candidate-id` and warns on skipped `round-prep` or
+  overridden `recommended` batches (using `.autopilot/last-prep.json`); warns
+  on placeholder `user-walk` candidates, suppresses `[NEXT]` when insights were
+  already captured during the round, adds `--unverified-visual` warning for
+  unverified UI score `> 3`, adds `idea-resolve --notes` alias, and forwards
+  `--candidate-id`/`--override-reason` on `round-start`.
+- **Refactored atomic backups**: extracted shared `io.atomic_backup` used by
+  `state.py`, `capabilities.py`, and `ideas.py` (net `-19` lines) and updated
+  stale `3.6` comment in `io.py`.
+- **`SKILL.md` rules**: forbids direct WIP commits straight to `main`, fake
+  `docs` candidates for `user-walk`, skipping `round-prep`, meta-goals like
+  "run 5 rounds", and unverified UI changes scored `4+`.
+
 ## 1.17.0 (2026-12-29)
 
 Divergent & Leap Engine release plus confirmed bug fixes, cross-language mining,

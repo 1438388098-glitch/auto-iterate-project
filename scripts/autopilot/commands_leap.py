@@ -291,8 +291,12 @@ def cmd_round_start(args):
                 (st.get("current_round") or {}).get("round")
             ),
         )
-    selected = ctx.get("selected_entries") or []
-    candidate_ids = [e["id"] for e in selected if e.get("id")]
+    explicit_cids = list(getattr(args, "candidate_id", None) or [])
+    if explicit_cids:
+        candidate_ids = explicit_cids
+    else:
+        selected = ctx.get("selected_entries") or []
+        candidate_ids = [e["id"] for e in selected if e.get("id")]
     mode = getattr(args, "mode", None) or "implement"
     if not candidate_ids and mode == "implement" and not getattr(args, "allow_empty", False):
         hint = payload.get("action_hint")
@@ -304,11 +308,15 @@ def cmd_round_start(args):
         )
     title = getattr(args, "title", None)
     if not title:
-        if selected:
-            title = selected[0].get("title") or "Round batch"
+        if explicit_cids:
+            title = None  # Let begin-round inherit from the first explicit candidate.
+        elif ctx.get("selected_entries"):
+            title = (ctx.get("selected_entries") or [{}])[0].get("title") or "Round batch"
         else:
             title = "{} round".format(mode)
-    reason = getattr(args, "reason", None) or "Auto-opened by round-start (mode={}).".format(mode)
+    reason = getattr(args, "reason", None)
+    if not reason and not explicit_cids:
+        reason = "Auto-opened by round-start (mode={}).".format(mode)
 
     class _NS(object):
         pass
@@ -318,6 +326,7 @@ def cmd_round_start(args):
     ns.title = title
     ns.reason = reason
     ns.candidate_id = candidate_ids or None
+    ns.override_reason = getattr(args, "override_reason", None)
     ns.mode = mode
     ns.hypothesis = getattr(args, "hypothesis", None)
     ns.falsify_by = getattr(args, "falsify_by", None)

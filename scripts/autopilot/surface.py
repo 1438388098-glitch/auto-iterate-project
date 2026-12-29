@@ -148,9 +148,9 @@ CLI_SURFACE = {
     ],
     'backlog-add': [
         '--based-on', '--confidence', '--depends-on', '--dry-run',
-        '--effort', '--effort-level', '--evidence', '--from-seed', '--help',
-        '--impact', '--json', '--lane', '--origin', '--reason', '--repo',
-        '--risk', '--title', '--type', '--value', '-h'
+        '--effort', '--effort-level', '--evidence', '--from-idea',
+        '--from-seed', '--help', '--impact', '--json', '--lane', '--origin',
+        '--reason', '--repo', '--risk', '--title', '--type', '--value', '-h'
     ],
     'backlog-update': [
         '--depends-on', '--dry-run', '--effort', '--help', '--id', '--json',
@@ -200,8 +200,8 @@ CLI_SURFACE = {
         '--help', '--repo', '--status', '-h'
     ],
     'idea-resolve': [
-        '--dry-run', '--help', '--id', '--json', '--reason', '--repo',
-        '--revisit-when', '--status', '-h'
+        '--dry-run', '--help', '--id', '--json', '--notes', '--reason',
+        '--repo', '--revisit-when', '--status', '-h'
     ],
     'idea-recombine': [
         '--help', '--limit', '--repo', '-h'
@@ -223,9 +223,9 @@ CLI_SURFACE = {
         '--dry-run', '--help', '--json', '--repo', '-h'
     ],
     'round-start': [
-        '--allow-empty', '--dry-run', '--falsify-by', '--help',
-        '--hypothesis', '--json', '--mode', '--reason', '--repo', '--title',
-        '-h'
+        '--allow-empty', '--candidate-id', '--dry-run', '--falsify-by',
+        '--help', '--hypothesis', '--json', '--mode', '--override-reason',
+        '--reason', '--repo', '--title', '-h'
     ],
 }
 

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -128,30 +129,45 @@ def detect_agent(cwd=None, home=None):
     return "generic", "fallback"
 
 
+_PY_VERSION_RE = re.compile(rb"Python\s+(\d+)\.(\d+)")
+MIN_PYTHON_VERSION = (3, 8)
+
+
 def detect_python():
     """Return the first python launcher that actually runs (-V), trying the
-    SKILL.md fallback order python -> python3 -> py. shutil.which alone is not
-    enough: a stale shim (e.g. the Windows Store alias) resolves on PATH but
-    cannot execute, and a dead python_cmd would poison every downstream
-    command. Falls back to "python" when nothing can be probed."""
+    SKILL.md fallback order python -> python3 -> py. Prefers Python >= 3.8
+    (matching CI/README support line), falling back to an older Python 3 only
+    if no 3.8+ launcher is available. Falls back to "python" when nothing can
+    be probed."""
+    older_py3 = None
     for candidate in ("python", "python3", "py"):
-        if not shutil.which(candidate):
+        resolved = shutil.which(candidate)
+        if not resolved:
             continue
         try:
+            # Pass the resolved path: on Windows CreateProcess searches the
+            # calling executable's directory before PATH, so a bare "python"
+            # would probe sys.executable instead of the PATH launcher.
             probe = subprocess.run(
-                [candidate, "-V"],
+                [resolved, "-V"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=15,
             )
         except (OSError, subprocess.SubprocessError):
             continue
+        if probe.returncode != 0:
+            continue
         version_text = (probe.stdout or b"") + (probe.stderr or b"")
-        if probe.returncode == 0 and b"Python 3" in version_text:
-            # 只接受 Python 3（wave18 终扫）：双 Python 主机上 python=2.7
-            # 同样退出 0，会让循环的第一条命令就指到跑不动本 helper 的解释器。
+        match = _PY_VERSION_RE.search(version_text)
+        if not match:
+            continue
+        version = (int(match.group(1)), int(match.group(2)))
+        if version >= MIN_PYTHON_VERSION:
             return candidate
-    return "python"
+        if version[0] == 3 and older_py3 is None:
+            older_py3 = candidate
+    return older_py3 or "python"
 
 
 def detect_shell(default):

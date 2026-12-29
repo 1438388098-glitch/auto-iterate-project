@@ -1,5 +1,5 @@
 name: auto-iterate-project
-version: 1.17.0
+version: 1.17.1
 description: "Use when the user asks to autonomously and continuously iterate, improve, verify, and commit a git repository over multiple rounds without per-step approval (e.g., auto-iterate, continuous self-improvement, 全自动迭代这个项目, 自动改进并提交这个仓库, 连续自动开发). Do NOT use for one-off bugfixes, single-file edits, or step-by-step approval."
 interface:
   display_name: "Auto Iterate Project"

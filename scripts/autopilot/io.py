@@ -183,12 +183,29 @@ def save_json(path, data):
         raise
 
 
+def atomic_backup(path):
+    """Write a single-generation atomic `.bak` beside `path` via temp file +
+    os.replace. Backup failures never block the primary write."""
+    backup = path.with_suffix(path.suffix + ".bak")
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return
+    tmp = path.with_name(path.name + ".tmp-bak")
+    try:
+        tmp.write_bytes(data)
+        os.replace(str(tmp), str(backup))
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def no_window_flags():
     """Windows: suppress the console flash a child process causes when the
     parent has no console (GUI agent hosts, pythonw launchers). getattr
-    fallback because the constant only exists from Python 3.7 — README pins
-    3.6 support, where 0 (the default behavior) is the only correct value.
-    0 on POSIX keeps the creationflags keyword harmless there."""
+    fallback keeps older Python 3 interpreters working cleanly."""
     if os.name == "nt":
         return getattr(subprocess, "CREATE_NO_WINDOW", 0)
     return 0

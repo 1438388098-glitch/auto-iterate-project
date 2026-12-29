@@ -350,23 +350,8 @@ def load_state(repo):
 
 
 def _atomic_backup(path):
-    """单代 .bak，原子落盘（轮 16 candidate-314）：备份自身用截断式
-    write_bytes 的话，崩溃/磁盘满会产生撕碎的 .bak——安全网恰在需要时
-    失效。与 io.save_json 同款 tmp+replace；备份失败不阻塞主写入。"""
-    backup = path.with_suffix(path.suffix + ".bak")
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return
-    tmp = path.with_name(path.name + ".tmp-bak")
-    try:
-        tmp.write_bytes(data)
-        os.replace(str(tmp), str(backup))
-    except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    """Compatibility alias forwarding to io.atomic_backup."""
+    io.atomic_backup(path)
 
 
 def save_state(repo, state):
@@ -1242,11 +1227,17 @@ def review_signal_health(backlog, min_samples=REVIEW_COLLAPSE_MIN_SAMPLES, share
     score accounting for > share_threshold, mark the signal collapsed so
     calibration neutralizes to 1.0 and check alerts the operator."""
     scores = []
+    seen_rounds = set()
     for candidate in (backlog or {}).get("candidates", []):
-        if candidate.get("status") != "completed":
+        if candidate.get("status") != "completed" or candidate.get("resolution") == "killed":
             continue
         score = candidate.get("review_score")
         if isinstance(score, (int, float)) and not isinstance(score, bool) and score == score:
+            rnd = candidate.get("round")
+            if rnd is not None:
+                if rnd in seen_rounds:
+                    continue
+                seen_rounds.add(rnd)
             scores.append(int(round(score)))
     if len(scores) < min_samples:
         return {
@@ -1291,6 +1282,9 @@ def compute_type_stats(backlog):
     global_value_n = 0
     for candidate in backlog.get("candidates", []):
         if candidate.get("origin") == "predicted":
+            continue
+        if candidate.get("resolution") == "killed":
+            # Falsified spikes are learning outcomes, not shipped type completions.
             continue
         candidate_type = _candidate_type(candidate)
         entry = stats.setdefault(
@@ -2122,7 +2116,7 @@ def build_retrospective(repo, state, cfg, lang="zh"):
     # 告警看近况，这里看全量（候选永不从 backlog 剪除）。
     origin_counts = {"observed": 0, "expansion": 0, "predicted": 0, "untagged": 0}
     for candidate in backlog.get("candidates") or []:
-        if candidate.get("status") != "completed":
+        if candidate.get("status") != "completed" or candidate.get("resolution") == "killed":
             continue
         origin = candidate.get("origin")
         if origin in ("observed", "expansion", "predicted"):

@@ -37,17 +37,7 @@ def load_ideas(repo):
 def save_ideas(repo, data):
     path = ideas_path_for(repo)
     if path.exists():
-        tmp = path.with_name(path.name + ".tmp-bak")
-        backup = path.with_suffix(path.suffix + ".bak")
-        try:
-            tmp.write_bytes(path.read_bytes())
-            import os
-            os.replace(str(tmp), str(backup))
-        except OSError:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+        io.atomic_backup(path)
     io.save_json(path, data)
 
 

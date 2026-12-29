@@ -5,7 +5,6 @@ and mechanically highlights missing capability dimensions: batch, resume,
 configurable, preview-undo, export-viz, error-recovery, observability, compose.
 """
 
-import os
 import sys
 from pathlib import Path
 
@@ -47,16 +46,7 @@ def load_capabilities(repo):
 def save_capabilities(repo, data):
     path = capabilities_path_for(repo)
     if path.exists():
-        tmp = path.with_name(path.name + ".tmp-bak")
-        backup = path.with_suffix(path.suffix + ".bak")
-        try:
-            tmp.write_bytes(path.read_bytes())
-            os.replace(str(tmp), str(backup))
-        except OSError:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+        io.atomic_backup(path)
     io.save_json(path, data)
 
 

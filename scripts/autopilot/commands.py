@@ -1146,18 +1146,35 @@ def cmd_complete_round(args):
             elif outcome == "kill":
                 exp_stats["spikes_kill"] = int(exp_stats.get("spikes_kill") or 0) + 1
                 try:
-                    ideas.add_idea(
-                        repo,
-                        title=args.title or current.get("title") or "Spike {}".format(current["round"]),
-                        why=current.get("hypothesis") or current.get("reason") or "",
-                        falsify_by=current.get("falsify_by") or "",
-                        lane="explore",
-                        status="killed",
-                        source="spike-round-{}".format(current["round"]),
-                        outcome_notes=args.summary or "",
+                    resolved_existing = False
+                    cur_cids = state.round_candidate_ids(current)
+                    if cur_cids:
+                        bl_for_idea = state.load_backlog(repo)
+                        for cid in cur_cids:
+                            cand_obj = state.find_candidate(bl_for_idea, cid) or {}
+                            from_idea = cand_obj.get("from_idea")
+                            if from_idea:
+                                updated_idea = ideas.resolve_idea(
+                                    repo, from_idea, "killed", reason=args.summary or ""
+                                )
+                                if updated_idea is not None:
+                                    resolved_existing = True
+                    if not resolved_existing:
+                        ideas.add_idea(
+                            repo,
+                            title=args.title or current.get("title") or "Spike {}".format(current["round"]),
+                            why=current.get("hypothesis") or current.get("reason") or "",
+                            falsify_by=current.get("falsify_by") or "",
+                            lane="explore",
+                            status="killed",
+                            source="spike-round-{}".format(current["round"]),
+                            outcome_notes=args.summary or "",
+                        )
+                except (ValueError, OSError) as exc:
+                    print(
+                        "[WARN] Could not record killed spike in ideas.json: {}".format(exc),
+                        file=sys.stderr,
                     )
-                except (ValueError, OSError):
-                    pass
             elif outcome == "pivot":
                 exp_stats["spikes_pivot"] = int(exp_stats.get("spikes_pivot") or 0) + 1
         elif round_mode == "simplify":
@@ -1175,6 +1192,12 @@ def cmd_complete_round(args):
                 ),
                 file=sys.stderr,
             )
+        candidate_extra = {}
+        if getattr(args, "review_score", None) is not None:
+            candidate_extra["review_score"] = args.review_score
+        if round_mode == "spike" and outcome == "kill":
+            # Mark falsified spikes so type/origin settlements exclude them as shipped work.
+            candidate_extra["resolution"] = "killed"
         _close_round(
             repo, st, current,
             status="completed",
@@ -1208,9 +1231,7 @@ def cmd_complete_round(args):
             },
             candidate_status="completed",
             candidate_round=current["round"],
-            candidate_extra=(
-                {"review_score": args.review_score} if getattr(args, "review_score", None) is not None else None
-            ),
+            candidate_extra=candidate_extra or None,
             uncommitted=uncommitted_now,
             seed_outcome="completed",
             billed=billed,
@@ -1240,12 +1261,25 @@ def cmd_complete_round(args):
                 io.append_log(repo, "push", "success")
 
         if round_mode == "user-walk":
-            print(
-                "[NEXT] Capture durable insights from this user-walk via `idea-add`, "
-                "`capability-add`, or `backlog-add --origin expansion --evidence ...` "
-                "(do not log a placeholder docs candidate).",
-                file=sys.stderr,
-            )
+            round_started = io.parse_time(current.get("started_at") or "")
+            captured = False
+            if round_started is not None:
+                try:
+                    bl_check = state.load_backlog(repo).get("candidates") or []
+                    for c in bl_check:
+                        cts = io.parse_time(c.get("created_at") or "")
+                        if cts is not None and cts >= round_started:
+                            captured = True
+                            break
+                except (SystemExit, OSError):
+                    pass
+            if not captured:
+                print(
+                    "[NEXT] Capture durable insights from this user-walk via `idea-add`, "
+                    "`capability-add`, or `backlog-add --origin expansion --evidence ...` "
+                    "(do not log a placeholder docs candidate).",
+                    file=sys.stderr,
+                )
         if push_warning:
             print("[WARN] Round completed but push failed: {}".format(push_warning), file=sys.stderr)
             return emit_result(args, True, "[OK] Round completed (push failed, see warning).",
@@ -2077,6 +2111,8 @@ def cmd_backlog_add(args):
             candidate["evidence"] = args.evidence
         if getattr(args, "lane", None):
             candidate["lane"] = args.lane
+        if getattr(args, "from_idea", None):
+            candidate["from_idea"] = args.from_idea
         if getattr(args, "dry_run", False):
             print(
                 "[DRY-RUN] Would add candidate {} ({}): {}.".format(

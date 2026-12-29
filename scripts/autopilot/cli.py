@@ -553,6 +553,8 @@ def build_parser():
                                     help="observed|predicted|expansion (predicted work is score-discounted and quota-limited; default observed, from-seed defaults predicted)")
     backlog_add_parser.add_argument("--lane", choices=["exploit", "growth", "explore"], default=None,
                                     help="Optional portfolio lane override (exploit|growth|explore)")
+    backlog_add_parser.add_argument("--from-idea", dest="from_idea", default=None,
+                                    help="Link this candidate to an existing idea id in .autopilot/ideas.json")
     backlog_add_parser.add_argument("--confidence", type=float, default=None,
                                     help="Belief 0.5-1.0 for predicted/expansion work (default 0.9 with --evidence, 0.75 without); observed is always 1.0")
     backlog_add_parser.add_argument("--based-on", default=None,
@@ -687,7 +689,7 @@ def build_parser():
     idea_resolve_parser.add_argument("--repo", default=".")
     idea_resolve_parser.add_argument("--id", required=True)
     idea_resolve_parser.add_argument("--status", choices=["open", "dormant", "killed", "promoted"], required=True)
-    idea_resolve_parser.add_argument("--reason", default="")
+    idea_resolve_parser.add_argument("--reason", "--notes", dest="reason", default="")
     idea_resolve_parser.add_argument("--revisit-when", dest="revisit_when", default=None)
     add_json(idea_resolve_parser)
     add_dry_run(idea_resolve_parser)
@@ -737,6 +739,10 @@ def build_parser():
     round_start_parser.add_argument("--repo", default=".")
     round_start_parser.add_argument("--title", default=None)
     round_start_parser.add_argument("--reason", default=None)
+    round_start_parser.add_argument("--candidate-id", action="append", default=None,
+                                    help="Explicit candidate id(s) to open instead of the recommended batch")
+    round_start_parser.add_argument("--override-reason", dest="override_reason", default=None,
+                                    help="Reason when overriding round-prep's recommended batch")
     round_start_parser.add_argument("--mode", choices=list(state.ROUND_MODES), default="implement")
     round_start_parser.add_argument("--hypothesis", default=None)
     round_start_parser.add_argument("--falsify-by", dest="falsify_by", default=None)

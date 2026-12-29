@@ -360,7 +360,7 @@ def build_check_payload(repo, full=False):
             "(deterministic capability gaps) or Deep Expansion (lens scan); do not "
             "grind existing types.".format(SUPPLY_GAP_ROUNDS),
         ))
-    if watch["pending"] >= 2 * candidates_per_round:
+    if stop_reason is None and watch["pending"] >= 2 * candidates_per_round:
         warnings.append(
             "Backlog pending ({}) is at least twice the batch width ({}); consider raising "
             "candidates_per_round to amortize the per-round fixed cost (verify, commit) over "
@@ -589,7 +589,7 @@ def build_check_payload(repo, full=False):
                 if isinstance(cfg.get("max_rounds"), int) else None
             ),
         },
-        "selected_count": len(selected_entries),
+        "selected_count": 0 if stop_reason is not None else len(selected_entries),
         "selected_empty_reason": selected_empty_reason,
         "wave_no": state.expansion_wave_count(st),  # 单调序号，窗口裁剪不再冻结（candidate-403）
         "lenses_used": lenses_used,
