@@ -27,10 +27,10 @@ Resolve `<skill>` to this file's parent directory (prefer `$SKILL_DIR`), then:
 | Step | Command (translate syntax if `detect-agent` reports `bash`) | Key rule |
 |---|---|---|
 | 0. Detect | `python <skill>/scripts/autopilot_state.py detect-agent --repo <repo>` | Use returned `python_cmd` & `command_style` (probe e.g. `py -3.13` if default python lacks test deps) |
-| 1. Health | `diagnose --repo <repo>` + `init` (if uninitialized) | Refuse dirty tree unless `allow_uncommitted_changes: true`; use `--branch-mode feature` for isolation |
-| 2. Prep | `round-prep --repo <repo>` (or `check --brief` for stop-only check) | Stop if `continue: false`; honor `action_hint`: `mine` → `expand` → `work` → `stop` |
-| 3. Supply | `mine --apply` / `capability-gaps` / `idea-recombine` / dual-track expansion | Deterministic supply first; rotate Audit (`lenses_unused`) + Generative (`leap.generative_lenses_unused`) |
-| 4. Open | `round-start --repo <repo>` (or `begin-round --candidate-id <id> --mode ...`) | `round-start` prevents forgotten `begin-round`; modes: `implement` \| `spike` \| `simplify` \| `user-walk` |
+| 1. Health | `diagnose --repo <repo>` + `init` (if uninitialized) | Dirty tree: propose a checkpoint branch or isolated worktree — NEVER commit large WIP directly onto `main` without explicit per-item confirmation |
+| 2. Prep | `round-prep --repo <repo>` (or `check --brief` for stop-only check) | Run EVERY round (never skip); stop if `continue: false`; honor `action_hint`: `mine` → `expand` → `work` → `stop` |
+| 3. Supply | `mine --apply` / `capability-gaps` / `idea-recombine` / dual-track expansion | Deterministic supply first; rotate Audit (`lenses_unused`) + Generative (`leap.generative_lenses_unused`); consider `profile.skill_hints` |
+| 4. Open | `round-start --repo <repo>` (or `begin-round --candidate-id <id> --mode ...`) | `begin-round` inherits `--title`/`--reason` from `--candidate-id`; never fake a `docs` candidate for `user-walk`; pass `--override-reason` when bypassing `recommended` |
 | 5. Do work | Smallest unit per candidate; read `directive-list` first; self-review diff | For `spike`, attach `--hypothesis` + `--falsify-by` (≤200 lines target); for `simplify`, target net diff ≤ 0 |
 | 6. Verify | Full `check_commands` every `verify_every_rounds` (3) & before commit/stop | Never pipe through `tail`/`head`/`grep` without `set -o pipefail`; run `eval-run` if `custom_evaluators` set |
 | 7. Commit | `git add <files>` → `commit --repo <repo> --summary "<msg>"` | Batched every `commit_every_rounds` (5); secret scan & `allow_paths`/`deny_paths` enforced; SHA auto-bound |
@@ -52,6 +52,11 @@ All helper commands below mean `python <skill>/scripts/autopilot_state.py <cmd> 
 | "Spike failed, call `block-round`" | A falsified spike is learning, not failure. Close via `complete-round --outcome kill` (auto-recorded in `ideas.json`). |
 | "Wait out the deadline" | Forbidden. Every `continue: true` check must trigger `mine`, expansion, a round, or a checkpoint. |
 | "Set `allow_uncommitted_changes` via `config-set`" | Guard-rail field — not settable via `config-set`. Commit/stash user changes or edit `config.json` intentionally (triggers drift warning). |
+| "Dirty tree: commit all WIP straight to `main`" | High risk. Propose a temporary checkpoint branch or isolated worktree first unless the user explicitly approves committing specific files to `main`. |
+| "Create a fake `docs` candidate to open `user-walk`" | Forbidden. `user-walk` opens cleanly with zero `--candidate-id` and must not inflate `docs` stats. |
+| "Skip `round-prep` and ignore `recommended`" | Run `round-prep` (or `round-start`) every round so `portfolio` and diversity quotas stay honest; pass `--override-reason` if deviating intentionally. |
+| "Write a meta-goal like 'complete 5 rounds'" | Empty tautology. Leave `goals` empty (let `max_rounds` stop the run) or write a verifiable product criterion. |
+| "Ship new UI without visual check as score 4+" | If live browser/runtime verification was skipped or canceled, pass `--unverified-visual`, score ≤ 3, and tell the user explicitly. |
 
 ## Setup & Environment
 
@@ -90,7 +95,7 @@ All helper commands below mean `python <skill>/scripts/autopilot_state.py <cmd> 
 - **Verify harness integrity**: confirm `check_commands` returns non-zero when a test fails; parse counts from an on-disk log file rather than tool output filters.
 - **Scope & secrets**: `commit` refuses `.autopilot/` (unless `track_state: true`), secrets (AWS, private keys, GitHub/Slack/Google/GitLab/PyPI/npm/`sk-*`/JWT, binary files, unreadable diffs), `allow_paths`/`deny_paths` violations, and diffs over `max_round_scope`. Bypass false positives only via `--allow-secrets` after inspection.
 - **Batch flush & handover**: flush uncommitted work before `finish` via `commit --round <n>`. Use `backlog-archive` (or `auto_archive_completed: true`) on long-lived repos to keep `backlog.json` lean.
-- **Reports**: phase reports auto-write every 10 completed rounds; `finish` writes `.autopilot/retrospective.md` (includes type stats, origin settlement, spike/simplify/user-walk summary, review health, and latest eval metrics).
+- **Reports & metrics**: phase reports auto-write every 10 completed rounds; `finish` writes `.autopilot/retrospective.md` (includes type stats, origin settlement with `untagged` separated, spike/simplify/user-walk summary, review health, and latest eval metrics). Note: `estimated_tokens` is a diff-line proxy, NOT actual LLM token consumption.
 - **Undo**: only via `undo-round --sha <sha> --summary "<why>"` (creates a revert commit).
 - **Checkpoints & escalation**: pause at `next_checkpoint_round` (if `checkpoint_every` set), when verification cannot run, when `goals` is empty with all budgets unset, or when scope cannot be split. On unattended runs, "verification cannot run" remains a hard stop; otherwise choose the conservative path and document it.
 - **Dashboard (optional)**: `config-set --dashboard` enables the read-only `127.0.0.1` panel (`dashboard --stop` to stop); never block on it.

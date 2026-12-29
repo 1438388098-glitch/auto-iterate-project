@@ -320,6 +320,16 @@ FRAMEWORK_EXCLUDE_DIRS = {"node_modules", "__pycache__", "dist", "build",
                           "venv", ".venv", "target", "vendor", "out"}
 
 
+def _is_framework_noise(path):
+    low = path.lower()
+    return (
+        low.startswith("preview/shots/")
+        or low.startswith("docs/superpowers/")
+        or "/assets/public/" in low
+        or low.endswith((".min.js", ".min.css", ".map"))
+    )
+
+
 def scan_project_framework(repo, domain_map=None, gitio=None):
     """init 时扫描仓库，产出项目总框架（域→模块→文件数），生长树据此绘制
     完整骨架而非只有轮次改过的文件。文件清单取 `git ls-files --cached
@@ -338,6 +348,8 @@ def scan_project_framework(repo, domain_map=None, gitio=None):
     for path in raw.splitlines():
         path = io._unquote_git_path(path.strip())
         if not path or path.startswith(io.AUTOPILOT_DIR + "/"):
+            continue
+        if _is_framework_noise(path):
             continue
         segments = path.split("/")
         if any(seg.startswith(".") or seg in FRAMEWORK_EXCLUDE_DIRS

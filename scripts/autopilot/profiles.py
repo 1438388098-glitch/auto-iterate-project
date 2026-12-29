@@ -5,7 +5,10 @@ tailored audit lenses, generative lenses, verify/smoke hints, and capability
 operators so auto-iterate-project adapts cleanly beyond Python CLI repos.
 """
 
+import json
 from pathlib import Path
+
+WEB_GAME_DEPS = ("pixi.js", "phaser", "three", "@babylonjs/core", "babylonjs", "kaplay", "kaboom", "excalibur")
 
 PROFILE_NAMES = (
     "auto",
@@ -103,6 +106,28 @@ def _has_ml_signal(root):
     return False
 
 
+def _read_package_json(root):
+    pkg = root / "package.json"
+    if not pkg.is_file():
+        return None
+    try:
+        data = json.loads(pkg.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else None
+    except (ValueError, OSError):
+        return None
+
+
+def _real_npm_verify_hints(pkg):
+    scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
+    if not isinstance(scripts, dict):
+        return []
+    hints = []
+    for name in ("verify", "test", "typecheck", "lint", "build"):
+        if name in scripts:
+            hints.append("npm run {}".format(name) if name != "test" else "npm test")
+    return hints[:3]
+
+
 def detect_profile(repo):
     """Return (profile_name, reason) from lightweight repo-root signals."""
     root = Path(repo)
@@ -112,7 +137,16 @@ def detect_profile(repo):
         return "rust-cli", "Cargo.toml detected"
     if (root / "go.mod").exists():
         return "go-service", "go.mod detected"
-    if (root / "package.json").exists():
+    pkg = _read_package_json(root)
+    if pkg is not None:
+        deps = {}
+        for section in ("dependencies", "devDependencies"):
+            block = pkg.get(section)
+            if isinstance(block, dict):
+                deps.update(block)
+        matched_game = sorted(dep for dep in WEB_GAME_DEPS if dep in deps)
+        if matched_game:
+            return "game-project", "web game engine dependency detected ({})".format(", ".join(matched_game))
         return "node-web", "package.json detected"
     if _has_ml_signal(root):
         return "data-ml", "ML/notebook signals detected"
@@ -151,7 +185,9 @@ def resolve_profile(repo, configured="auto"):
     spec["reason"] = reason
     spec["audit_lenses"] = list(spec["audit_lenses"])
     spec["generative_lenses"] = list(spec["generative_lenses"])
-    spec["verify_hints"] = list(spec["verify_hints"])
+    pkg = _read_package_json(Path(repo))
+    npm_hints = _real_npm_verify_hints(pkg) if pkg is not None else []
+    spec["verify_hints"] = npm_hints if npm_hints else list(spec["verify_hints"])
     spec["capability_hints"] = list(spec["capability_hints"])
     spec["skill_hints"] = list(spec["skill_hints"])
     return spec

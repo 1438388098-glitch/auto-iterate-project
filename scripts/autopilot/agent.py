@@ -15,6 +15,7 @@ AGENT_OVERRIDE_ENV = "AUTOPILOT_AGENT"
 # (`VAR= cmd` in a shell exports the name with ""), keeping accidental exports
 # from hijacking detection.
 AGENT_ENV_SIGNALS = [
+    ("antigravity", ("ANTIGRAVITY", "ANTIGRAVITY_AGENT", "AGY_SESSION", "AGY_ACCOUNT")),
     ("opencode", ("OPENCODE",)),
     # CLAUDECODE（无下划线）是 Claude Code 实际注入的环境变量名；
     # CLAUDE_CODE_ENTRYPOINT 是其官方文档列出的入口标记。
@@ -31,6 +32,13 @@ AGENT_MARKER_FILES = [
 ]
 
 AGENT_PROFILES = {
+    "antigravity": {
+        "label": "Antigravity",
+        "default_shell": "powershell" if os.name == "nt" else "bash",
+        "skill_dir": ".agents/skills",
+        "project_marker": "AGENTS.md",
+        "agent_config": "~/.gemini/antigravity",
+    },
     "opencode": {
         "label": "OpenCode",
         "default_shell": "powershell" if os.name == "nt" else "bash",
@@ -61,7 +69,7 @@ AGENT_PROFILES = {
     },
 }
 
-KNOWN_AGENTS = ("opencode", "claude-code", "codex", "generic")
+KNOWN_AGENTS = ("antigravity", "opencode", "claude-code", "codex", "generic")
 
 
 def _env_var_present(name):

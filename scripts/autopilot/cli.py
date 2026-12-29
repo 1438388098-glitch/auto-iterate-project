@@ -164,10 +164,14 @@ def build_parser():
 
     begin_parser = subparsers.add_parser("begin-round", help="Open a round")
     begin_parser.add_argument("--repo", default=".")
-    begin_parser.add_argument("--title", required=True)
-    begin_parser.add_argument("--reason", required=True)
+    begin_parser.add_argument("--title", default=None,
+                             help="Round title (defaults to the first --candidate-id's title when omitted)")
+    begin_parser.add_argument("--reason", default=None,
+                             help="Round reason (defaults to the first --candidate-id's reason when omitted)")
     begin_parser.add_argument("--candidate-id", action="append", default=None,
                              help="Backlog candidate id for this round (repeatable for multi-candidate rounds)")
+    begin_parser.add_argument("--override-reason", dest="override_reason", default=None,
+                             help="Explicit reason when intentionally overriding round-prep's recommended batch")
     begin_parser.add_argument("--mode", choices=list(state.ROUND_MODES), default=None,
                              help="Round mode: implement (default) | spike | simplify | user-walk")
     begin_parser.add_argument("--hypothesis", default=None,
@@ -193,6 +197,8 @@ def build_parser():
     complete_parser.add_argument("--below-threshold", action="store_true",
                                  help="Record the round as completed even when --review-score is below review_threshold "
                                       "(the low score still feeds calibration; it does not count as blocked)")
+    complete_parser.add_argument("--unverified-visual", dest="unverified_visual", action="store_true",
+                                 help="Flag UI/frontend changes that were not visually verified in a live browser/runtime")
     add_json(complete_parser)
     add_dry_run(complete_parser)
     complete_parser.set_defaults(func=commands.cmd_complete_round)

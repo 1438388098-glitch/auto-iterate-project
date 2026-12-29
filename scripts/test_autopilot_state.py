@@ -5200,7 +5200,7 @@ class ContractTests(RepoTest):
             {
                 "id", "title", "reason", "type", "risk", "depends_on", "impact",
                 "value", "effort", "status", "round", "created_at", "updated_at",
-                "score", "score_breakdown", "ready", "blocked_by",
+                "origin", "score", "score_breakdown", "ready", "blocked_by",
                 "unlocks", "below_floor", "selected",
             },
         )
@@ -6179,7 +6179,7 @@ class CliEntryPointTests(RepoTest):
         self.assertEqual(result.returncode, 0, result.stderr)
         payload = json.loads(result.stdout)
         self.assertIn(payload["agent"],
-                      ("opencode", "claude-code", "codex", "generic"))
+                      ("antigravity", "opencode", "claude-code", "codex", "generic"))
         self.assertIn("adaptation", payload)
 
 
@@ -7417,6 +7417,113 @@ class AntiDriftGuardsTests(unittest.TestCase):
                 if node.__class__.__name__ == "Match":
                     bad.append("{}:{}: match/case syntax".format(path.name, node.lineno))
         self.assertEqual(bad, [])
+
+
+class ShuabaoFieldFixTests(RepoTest):
+    """1.17.1 regressions traced directly to the Shuabao (node-web/game) field run."""
+
+    def test_miner_ignores_nested_git_repo_gitexclude_and_minified_bundles(self):
+        from autopilot import miner
+        # Nested cloned repo (even if not in .gitignore — e.g. only .git/info/exclude).
+        nested = self.repo / "auto-iterate-project"
+        (nested / "scripts").mkdir(parents=True, exist_ok=True)
+        (nested / ".git").mkdir(parents=True, exist_ok=True)
+        (nested / "scripts" / "tool.py").write_text("def hidden_fn():\n    try:\n        pass\n    except Exception:\n        pass\n", encoding="utf-8")
+        exclude = self.repo / ".git" / "info" / "exclude"
+        exclude.write_text(exclude.read_text(encoding="utf-8") + "\nauto-iterate-project/\n", encoding="utf-8")
+
+        # Minified/hashed Android asset bundle.
+        bundle = self.repo / "android" / "app" / "src" / "main" / "assets" / "public" / "assets"
+        bundle.mkdir(parents=True, exist_ok=True)
+        (bundle / "index-DujIXjVl.js").write_text("// TODO: fake\n" + "a=1;" * 400 + "\n", encoding="utf-8")
+
+        # Real TS source + test file.
+        src = self.repo / "src"
+        tests = src / "__tests__"
+        tests.mkdir(parents=True, exist_ok=True)
+        (src / "loot.ts").write_text("export function untestedCalc() { return 42; }\nexport function testedCalc() { return 1; }\n", encoding="utf-8")
+        (tests / "loot.test.ts").write_text("import { testedCalc } from '../loot'; testedCalc();\n", encoding="utf-8")
+
+        # Note: hotspot ignores pure markdown/images.
+        self.git("add", "src/loot.ts", "src/__tests__/loot.test.ts")
+        self.git("commit", "-q", "-m", "add ts src")
+
+        res = miner.mine_repo(self.repo)
+        all_files = [str(f.get("file") or "") for f in res["findings"]]
+        self.assertFalse(any("auto-iterate-project" in p for p in all_files), all_files)
+        self.assertFalse(any("index-DujIXjVl" in p for p in all_files), all_files)
+        gap_titles = [f["title"] for f in res["findings"] if f["kind"] == "test-gap"]
+        self.assertTrue(any("`untestedCalc`" in t for t in gap_titles), gap_titles)
+        self.assertFalse(any("`testedCalc`" in t for t in gap_titles), gap_titles)
+
+    def test_profile_detects_web_game_and_real_npm_scripts(self):
+        from autopilot import profiles as ap_profiles
+        (self.repo / "package.json").write_text(
+            json.dumps({
+                "dependencies": {"pixi.js": "^8.0.0", "react": "^19.0.0"},
+                "scripts": {"verify": "vitest run", "typecheck": "tsc --noEmit"},
+            }),
+            encoding="utf-8",
+        )
+        resolved = ap_profiles.resolve_profile(self.repo, "auto")
+        self.assertEqual(resolved["name"], "game-project")
+        self.assertEqual(resolved["verify_hints"], ["npm run verify", "npm run typecheck"])
+
+    def test_detect_agent_recognizes_antigravity(self):
+        from autopilot import agent as ap_agent
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_AGENT": "1"}, clear=False):
+            os.environ.pop("AUTOPILOT_AGENT", None)
+            detected, by = ap_agent.detect_agent(cwd=self.repo, home=self.tmp)
+        self.assertEqual(detected, "antigravity")
+        self.assertEqual(by, "env:ANTIGRAVITY_AGENT")
+
+    def test_begin_round_inherits_title_reason_and_warns_prep_override(self):
+        self.run_state("init", "--candidates-per-round", "1")
+        self.run_state("backlog-add", "--title", "First A", "--reason", "reason A", "--value", "5", "--effort", "1", "--type", "bugfix")
+        self.run_state("backlog-add", "--title", "Second B", "--reason", "reason B", "--value", "3", "--effort", "2", "--type", "feature")
+        # Backlog-add always stamps origin explicitly now.
+        b = self.read_json("backlog.json")
+        self.assertEqual(b["candidates"][0]["origin"], "observed")
+
+        prep = json.loads(self.run_state("round-prep").stdout)
+        self.assertEqual(prep["recommended"], ["candidate-001"])
+        # Override without --override-reason warns, and inherits title/reason automatically!
+        res = self.run_state("begin-round", "--candidate-id", "candidate-002")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("ignores round-prep", res.stderr)
+        cur = self.read_json("state.json")["current_round"]
+        self.assertEqual(cur["title"], "Second B")
+        self.assertEqual(cur["reason"], "reason B")
+        # Unverified visual + high score warns.
+        done = self.run_state("complete-round", "--summary", "ui tweaked", "--review-score", "4", "--unverified-visual")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("--unverified-visual", done.stderr)
+        self.assertTrue(self.read_json("state.json")["history"][-1]["unverified_visual"])
+
+    def test_retro_reports_untagged_legacy_origin_honestly(self):
+        self.run_state("init")
+        b_path = self.repo / ".autopilot" / "backlog.json"
+        b = {
+            "next_id": 2,
+            "candidates": [{"id": "candidate-001", "title": "legacy", "type": "bugfix", "value": 4, "effort": 1, "status": "completed"}],
+        }
+        b_path.write_text(json.dumps(b), encoding="utf-8")
+        retro = self.run_state("retrospective", "--lang", "en").stdout
+        self.assertIn("untagged", retro)
+        self.assertNotIn("observed (mine/routine)（observed）：1", retro)
+
+    def test_user_walk_warning_and_goal_met_seed_hint(self):
+        self.run_state("init", "--goal", "Ship X")
+        self.run_state("backlog-add", "--title", "fake", "--reason", "r", "--type", "docs", "--value", "3", "--effort", "1")
+        op = self.run_state("begin-round", "--mode", "user-walk", "--candidate-id", "candidate-001")
+        self.assertEqual(op.returncode, 0, op.stderr)
+        self.assertIn("placeholder", op.stderr)
+        done = self.run_state("complete-round", "--summary", "walked", "--outcome", "findings")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("[NEXT]", done.stderr)
+        gm = self.run_state("goal-met", "--goal", "Ship X", "--round", "1")
+        self.assertEqual(gm.returncode, 0, gm.stderr)
+        self.assertIn("without --next-step", gm.stderr)
 
 
 if __name__ == "__main__":

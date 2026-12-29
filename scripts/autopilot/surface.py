@@ -49,13 +49,13 @@ CLI_SURFACE = {
     ],
     'begin-round': [
         '--candidate-id', '--dry-run', '--falsify-by', '--help',
-        '--hypothesis', '--json', '--mode', '--reason', '--repo', '--title',
-        '-h'
+        '--hypothesis', '--json', '--mode', '--override-reason', '--reason',
+        '--repo', '--title', '-h'
     ],
     'complete-round': [
         '--below-threshold', '--commit-sha', '--dry-run', '--help', '--json',
         '--outcome', '--repo', '--review-notes', '--review-score',
-        '--summary', '--title', '--tokens', '-h'
+        '--summary', '--title', '--tokens', '--unverified-visual', '-h'
     ],
     'block-round': [
         '--dry-run', '--help', '--json', '--reason', '--repo', '--title',

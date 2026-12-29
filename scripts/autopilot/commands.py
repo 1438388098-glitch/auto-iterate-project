@@ -455,12 +455,24 @@ def cmd_begin_round(args):
         round_number = st.get("round_seq", 0) + 1
         if getattr(args, "dry_run", False):
             print(
-                "[DRY-RUN] Would open round {}: {}.".format(round_number, args.title),
+                "[DRY-RUN] Would open round {}: {}.".format(round_number, getattr(args, "title", None) or "(from candidate)"),
                 file=sys.stderr,
             )
             return 0
         candidate_ids = list(args.candidate_id) if args.candidate_id else []
         backlog = state.load_backlog(repo)
+        # 1.17.1: inherit title/reason from the first --candidate-id when omitted
+        # so agents stop hitting avoidable argparse failures.
+        first_cand = state.find_candidate(backlog, candidate_ids[0]) if candidate_ids else None
+        round_title = getattr(args, "title", None) or (first_cand or {}).get("title")
+        round_reason = getattr(args, "reason", None) or (
+            (first_cand or {}).get("reason") or ("Work {}".format(", ".join(candidate_ids)) if candidate_ids else None)
+        )
+        if not round_title or not round_reason:
+            return emit_result(
+                args, False,
+                "[ERROR] begin-round requires --title and --reason (or a valid --candidate-id to inherit them from).",
+            )
         # type_stats 快照自愈（candidate-450 根因守卫）：快照只随特定命令刷新，
         # 任何漏刷新路径或手改 backlog 都让它静默失真并污染饱和判定与复盘——
         # 每次开轮先对账，漂移非零即重算落盘 + warn 审计。独立先落盘：后续
@@ -507,6 +519,38 @@ def cmd_begin_round(args):
                 args, False,
                 "[ERROR] Invalid --mode '{}'. Must be one of {}.".format(mode, "|".join(state.ROUND_MODES)),
             )
+        if mode == "user-walk" and candidate_ids:
+            print(
+                "[WARN] user-walk does not require a placeholder --candidate-id; avoid adding fake docs entries solely to open a walkthrough round.",
+                file=sys.stderr,
+            )
+        # 1.17.1: advisory check against the latest round-prep snapshot (.autopilot/last-prep.json).
+        prep_path = repo / io.AUTOPILOT_DIR / "last-prep.json"
+        if prep_path.is_file() and mode == "implement" and candidate_ids:
+            try:
+                last_prep = io.load_json(prep_path, {}) or {}
+            except SystemExit:
+                last_prep = {}
+            rec_ids = list(last_prep.get("recommended") or [])
+            if last_prep.get("round_number") != round_number:
+                print(
+                    "[WARN] round-prep was not run for round {} (last prep was for round {}). "
+                    "Run round-prep or round-start so portfolio/diversity quotas apply.".format(
+                        round_number, last_prep.get("round_number")
+                    ),
+                    file=sys.stderr,
+                )
+                io.append_log(repo, "begin-round", "warn", reason="skipped-prep", round=round_number)
+            elif rec_ids and not set(candidate_ids).intersection(rec_ids) and not getattr(args, "override_reason", None):
+                print(
+                    "[WARN] Selected {} ignores round-prep's recommended batch {}. "
+                    "Pass --override-reason when deviating intentionally.".format(candidate_ids, rec_ids),
+                    file=sys.stderr,
+                )
+                io.append_log(
+                    repo, "begin-round", "warn", reason="recommended-override",
+                    round=round_number, selected=candidate_ids, recommended=rec_ids,
+                )
         if not candidate_ids and mode == "implement":
             if ready_above:
                 io.append_log(repo, "begin-round", "error", reason="no candidate ids while ready backlog exists")
@@ -657,8 +701,8 @@ def cmd_begin_round(args):
 
         current = {
             "round": round_number,
-            "title": args.title,
-            "reason": args.reason,
+            "title": round_title,
+            "reason": round_reason,
             "mode": mode,
             "hypothesis": getattr(args, "hypothesis", None) or "",
             "falsify_by": getattr(args, "falsify_by", None) or "",
@@ -679,7 +723,7 @@ def cmd_begin_round(args):
         io.append_log(
             repo, "begin-round", "success",
             round=round_number, candidate_id=candidate_ids,
-            title=args.title, start_sha=start_sha,
+            title=round_title, start_sha=start_sha,
         )
     # Observation dashboard (1.8.0): fire-and-forget spawn AFTER the run lock
     # is released — first enable busy-waits up to 5s inside ensure (spawn
@@ -1123,6 +1167,14 @@ def cmd_complete_round(args):
         elif round_mode == "user-walk":
             exp_stats["user_walk_rounds"] = int(exp_stats.get("user_walk_rounds") or 0) + 1
 
+        unverified_visual = bool(getattr(args, "unverified_visual", False))
+        if unverified_visual and getattr(args, "review_score", None) is not None and args.review_score > 3:
+            print(
+                "[WARN] --unverified-visual set with --review-score {}; UI changes without live visual verification should normally score <= 3 and be flagged clearly in the summary.".format(
+                    args.review_score
+                ),
+                file=sys.stderr,
+            )
         _close_round(
             repo, st, current,
             status="completed",
@@ -1134,6 +1186,7 @@ def cmd_complete_round(args):
                 "mode": round_mode,
                 "outcome": outcome,
                 "net_lines": net_lines,
+                "unverified_visual": unverified_visual,
                 "title": args.title or current.get("title"),
                 "summary": args.summary or "",
                 "commit_sha": commit_sha,
@@ -1186,6 +1239,13 @@ def cmd_complete_round(args):
             else:
                 io.append_log(repo, "push", "success")
 
+        if round_mode == "user-walk":
+            print(
+                "[NEXT] Capture durable insights from this user-walk via `idea-add`, "
+                "`capability-add`, or `backlog-add --origin expansion --evidence ...` "
+                "(do not log a placeholder docs candidate).",
+                file=sys.stderr,
+            )
         if push_warning:
             print("[WARN] Round completed but push failed: {}".format(push_warning), file=sys.stderr)
             return emit_result(args, True, "[OK] Round completed (push failed, see warning).",
@@ -1539,6 +1599,12 @@ def cmd_goal_met(args):
             message = "[OK] Goal marked met. All goals are met; entering the expansion phase (expand_after_goals). Wave 0: verify and value-gate the direction seeds first."
         else:
             message = "[OK] Goal marked met."
+        if not next_steps:
+            print(
+                "[WARN] goal-met recorded without --next-step; Wave 0 direction seeds remain empty. "
+                "Add a causal follow-up hypothesis when expanding further.",
+                file=sys.stderr,
+            )
         if seeds:
             # Text-mode consumers need the ids: SKILL.md's Wave 0 next step is
             # `backlog-add --from-seed <id>` / `seed-reject --id <id>`.
@@ -1999,14 +2065,16 @@ def cmd_backlog_add(args):
             candidate["risk"] = args.risk if args.risk is not None else (seed_risk or 1)
             candidate["from_seed"] = seed["id"]
             candidate["hypothesis"] = seed.get("hypothesis") or ""
+        candidate["origin"] = origin
         if origin != "observed" or seed is not None:
-            candidate["origin"] = origin
             candidate["confidence"] = confidence
             based_on = getattr(args, "based_on", None)
             if based_on is None and seed is not None:
                 based_on = seed.get("source_goal") or ""
             candidate["based_on"] = based_on or ""
             candidate["evidence"] = getattr(args, "evidence", None) or ""
+        elif getattr(args, "evidence", None):
+            candidate["evidence"] = args.evidence
         if getattr(args, "lane", None):
             candidate["lane"] = args.lane
         if getattr(args, "dry_run", False):
@@ -3744,6 +3812,19 @@ def cmd_round_prep(args):
         else None
     )
     payload.pop("_ctx", None)
+    # 1.17.1: persist last-prep snapshot outside state.json (zero schema drift)
+    # so begin-round can warn when prep is skipped or recommended is overridden.
+    try:
+        io.save_json(
+            repo / io.AUTOPILOT_DIR / "last-prep.json",
+            {
+                "at": io.now_iso(),
+                "round_number": payload.get("next_round_number"),
+                "recommended": list(payload.get("recommended") or []),
+            },
+        )
+    except OSError:
+        pass
     _audit_loop_decision(repo, payload, "round-prep")
     print(json.dumps(payload, indent=2, ensure_ascii=False))
     return 0

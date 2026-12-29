@@ -83,7 +83,26 @@ GO_SWALLOW_RE = re.compile(r"\bif\s+err\s*!=\s*nil\s*\{\s*(?://[^\n]*)?\s*\}|(?:
 
 # Test modules by basename; names merely containing "test" (contest.py) do not count.
 TEST_MODULE_RE = re.compile(r"(?:^|/)(?:test_[^/]*|[^/]*_test|test)\.py$", re.I)
-TEST_DIR_NAMES = ("test", "tests")
+JS_TEST_RE = re.compile(r"(?:^|/)[^/]+\.(?:test|spec)\.[jt]sx?$", re.I)
+TEST_DIR_NAMES = ("test", "tests", "__tests__")
+
+# Generated/bundled/report path patterns never worth mining as source debt.
+NOISE_PATH_RE = re.compile(
+    r"(?:^|/)(?:android|ios)/.*?/(?:assets|public)/"
+    r"|(?:^|/)preview/shots/"
+    r"|(?:^|/)docs/superpowers/reports/"
+    r"|\.(?:min|bundle)\.(?:js|mjs|cjs|css)$"
+    r"|\.map$"
+    r"|\.d\.ts$"
+    r"|-[A-Za-z0-9_-]{8,}\.(?:js|css)$",
+    re.I,
+)
+
+# JS/TS exported symbol declarations for lightweight test-gap & dead-export checks.
+JS_EXPORT_RE = re.compile(
+    r"^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)",
+    re.M,
+)
 
 MINE_KINDS = (
     "markers",
@@ -97,8 +116,77 @@ MINE_KINDS = (
 )
 
 
+def _nested_git_roots(root):
+    """Relative prefixes of nested git repositories under root (excluding root/.git).
+    Prevents a vendored/cloned tool directory (like auto-iterate-project/ inside
+    a target repo) from flooding mine output even when gitignored only locally."""
+    nested = set()
+    root_resolved = root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur = Path(dirpath)
+        if cur != root and (".git" in dirnames or ".git" in filenames):
+            try:
+                rel = str(cur.resolve().relative_to(root_resolved)).replace("\\", "/")
+                nested.add(rel.casefold() + "/")
+            except ValueError:
+                pass
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            d for d in dirnames
+            if d.casefold() not in SKIP_DIRS_FOLD and not d.startswith(".egg")
+        ]
+    return tuple(sorted(nested))
+
+
+def _is_noise_path(rel, nested_prefixes=()):
+    norm = rel.replace("\\", "/").lstrip("./")
+    folded = norm.casefold()
+    if any(folded.startswith(prefix) for prefix in nested_prefixes):
+        return True
+    if any(part.casefold() in SKIP_DIRS_FOLD for part in norm.split("/")):
+        return True
+    return bool(NOISE_PATH_RE.search(norm))
+
+
+def _is_minified_text(text):
+    for line in text.splitlines()[:20]:
+        if len(line) > 1200:
+            return True
+    return False
+
+
 def _iter_source_files(repo, suffixes=None):
+    """Enumerate repository source files, honoring .gitignore and
+    .git/info/exclude via `git ls-files` whenever inside a git repo, skipping
+    nested git repos and bundled/minified noise paths."""
     root = Path(repo)
+    nested = _nested_git_roots(root)
+    allowed_suffixes = suffixes if suffixes is not None else SOURCE_SUFFIXES
+    seen = set()
+
+    result = io.run_git(
+        repo, "-c", "core.quotepath=false", "ls-files", "--cached", "--others", "--exclude-standard", "-z"
+    )
+    if result.returncode == 0:
+        for rel in (result.stdout or "").split("\0"):
+            if not rel:
+                continue
+            rel_norm = rel.replace("\\", "/")
+            if _is_noise_path(rel_norm, nested):
+                continue
+            path = root / rel_norm
+            if path.suffix.lower() not in allowed_suffixes:
+                continue
+            if not path.is_file():
+                continue
+            key = rel_norm.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            yield path
+        return
+
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             d for d in dirnames
@@ -106,20 +194,18 @@ def _iter_source_files(repo, suffixes=None):
         ]
         for name in filenames:
             path = Path(dirpath) / name
-            if suffixes is not None and path.suffix.lower() not in suffixes:
+            if path.suffix.lower() not in allowed_suffixes:
                 continue
-            if suffixes is None and path.suffix.lower() not in SOURCE_SUFFIXES:
-                continue
-            if any(part.casefold() in SKIP_DIRS_FOLD for part in path.parts):
+            rel_norm = _rel(repo, path)
+            if _is_noise_path(rel_norm, nested):
                 continue
             yield path
 
 
 def _is_test_path(rel):
-    """True for test modules (test_*.py / *_test.py / test.py) and anything
-    under a tests/ or test/ directory component."""
+    """True for Python/JS/TS test modules and anything under tests/test/__tests__."""
     norm = rel.replace("\\", "/").lower()
-    if TEST_MODULE_RE.search(norm):
+    if TEST_MODULE_RE.search(norm) or JS_TEST_RE.search(norm):
         return True
     return any(part in TEST_DIR_NAMES for part in norm.split("/")[:-1])
 
@@ -165,6 +251,8 @@ def scan_markers(repo, limit=30):
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
+            continue
+        if _is_minified_text(text):
             continue
         in_fence = False
         is_md = path.suffix.lower() == ".md"
@@ -228,6 +316,8 @@ def scan_swallowed(repo, limit=20):
             try:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
+                continue
+            if _is_minified_text(text):
                 continue
             for match in regex.finditer(text):
                 lineno = text[: match.start()].count("\n") + 1
@@ -403,8 +493,54 @@ def _python_ast_referenced_names(text, skip_def_name=None):
     return refs
 
 
+def _scan_js_ts_test_gap(repo, limit=25):
+    """TS/TSX/JS/JSX exported symbols with no reference in any test/spec file."""
+    test_chunks = []
+    for path in _iter_source_files(repo, suffixes={".ts", ".tsx", ".js", ".jsx"}):
+        rel = _rel(repo, path)
+        if _is_test_path(rel):
+            try:
+                test_chunks.append(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+    if not test_chunks:
+        return []
+    corpus = "\n".join(test_chunks)
+    findings = []
+    for path in _iter_source_files(repo, suffixes={".ts", ".tsx", ".js", ".jsx"}):
+        rel = _rel(repo, path)
+        if _is_test_path(rel):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _is_minified_text(text):
+            continue
+        for match in JS_EXPORT_RE.finditer(text):
+            name = match.group(1)
+            if len(name) < 3 or name in ("default", "props", "styles"):
+                continue
+            if not re.search(r"\b" + re.escape(name) + r"\b", corpus):
+                lineno = text[: match.start()].count("\n") + 1
+                findings.append(_finding(
+                    "test-gap",
+                    "Cover exported symbol `{}` with tests".format(name),
+                    "No JS/TS test file references this export.",
+                    "{}:{}: export {}".format(rel, lineno, name),
+                    file=rel,
+                    line=lineno,
+                    suggested_type="test",
+                    value=4,
+                    effort=3,
+                ))
+                if len(findings) >= limit:
+                    return findings
+    return findings
+
+
 def scan_test_gap(repo, limit=25):
-    """Public Python defs/classes with no obvious AST test reference."""
+    """Public Python and JS/TS defs/exports with no obvious test reference."""
     test_refs = set()
     test_texts = []
     test_files = []
@@ -421,7 +557,10 @@ def scan_test_gap(repo, limit=25):
                 pass
             test_files.append(rel)
     if not test_files:
-        # No tests at all: report that as one high-value finding rather than N.
+        # Check JS/TS tests before assuming the repo has no tests at all.
+        js_gaps = _scan_js_ts_test_gap(repo, limit=limit)
+        if js_gaps:
+            return js_gaps
         sources = [p for p in _iter_source_files(repo, suffixes={".py"})]
         if sources:
             rel = _rel(repo, sources[0])
@@ -460,6 +599,8 @@ def scan_test_gap(repo, limit=25):
                 ))
                 if len(findings) >= limit:
                     return findings
+    if len(findings) < limit:
+        findings.extend(_scan_js_ts_test_gap(repo, limit=limit - len(findings)))
     return findings
 
 
@@ -478,6 +619,7 @@ def scan_hotspot(repo, limit=10, before_sha=None):
     result = io.run_git(repo, "-c", "core.quotepath=false", *log_args)
     if result.returncode != 0:
         return []
+    nested = _nested_git_roots(Path(repo))
     counts = Counter()
     for line in result.stdout.splitlines():
         line = line.strip()
@@ -489,7 +631,10 @@ def scan_hotspot(repo, limit=10, before_sha=None):
         rel = parts[-1].strip()
         if not rel:
             continue
-        if any(part.casefold() in SKIP_DIRS_FOLD for part in Path(rel).parts):
+        if _is_noise_path(rel, nested):
+            continue
+        # Skip pure docs/reports from churn hotspots so code hotspots surface first.
+        if rel.lower().endswith((".md", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".json")):
             continue
         counts[rel] += 1
     findings = []
