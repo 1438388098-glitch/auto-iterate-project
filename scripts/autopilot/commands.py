@@ -226,6 +226,8 @@ def cmd_init(args):
         cfg["custom_scanners"] = list(args.custom_scanners)
     if getattr(args, "custom_evaluators", None):
         cfg["custom_evaluators"] = list(args.custom_evaluators)
+    if getattr(args, "mine_exclude", None):
+        cfg["mine_exclude"] = list(args.mine_exclude)
     if getattr(args, "auto_archive_completed", None) is not None:
         cfg["auto_archive_completed"] = bool(args.auto_archive_completed)
     if args.min_candidate_value is not None:
@@ -416,7 +418,10 @@ def cmd_begin_round(args):
             # 小改动不强制，避免每轮白扫。失败保持原 map / None。
             if dd_scan.project_map_stale(st.get("project_map"), repo):
                 st["project_map"] = dd_scan.scan_project_framework(
-                    repo, (cfg.get("dashboard") or {}).get("domain_map"))
+                    repo,
+                    (cfg.get("dashboard") or {}).get("domain_map"),
+                    exclude_patterns=cfg.get("mine_exclude"),
+                )
         except Exception as exc:
             # 可选可观测路径：循环永不依赖 project map（软失败契约不变），
             # 但纯静默会藏住真实损坏——降级为审计事件。
@@ -3118,6 +3123,10 @@ def cmd_config_set(args):
         requested["custom_evaluators"] = []
     elif getattr(args, "custom_evaluators", None):
         requested["custom_evaluators"] = list(args.custom_evaluators)
+    if getattr(args, "clear_mine_exclude", False):
+        requested["mine_exclude"] = []
+    elif getattr(args, "mine_exclude", None):
+        requested["mine_exclude"] = list(args.mine_exclude)
     if getattr(args, "auto_archive_completed", None) is not None:
         requested["auto_archive_completed"] = bool(args.auto_archive_completed)
     # Dashboard fields are nested under "dashboard" in config.json, so they
@@ -3158,6 +3167,7 @@ def cmd_config_set(args):
             "--non-goal/--clear-non-goals, "
             "--custom-scanner/--clear-custom-scanners, "
             "--custom-evaluator/--clear-custom-evaluators, "
+            "--mine-exclude/--clear-mine-exclude, "
             "--auto-archive-completed/--no-auto-archive-completed, "
             "--dashboard/--no-dashboard, --dashboard-port).",
         )
@@ -3630,11 +3640,12 @@ def cmd_mine(args):
             # before_sha bounds hotspot to pre-run history: the run's own fresh
             # commits are work in progress, not pre-existing hotspots.
             per_kind = 20 if limit is None else limit
+            cfg = config.load_config(repo)
             result = miner.mine_repo(
                 repo, kinds=kinds, per_kind_limit=per_kind,
                 before_sha=st.get("run_start_sha"),
+                exclude_patterns=cfg.get("mine_exclude"),
             )
-            cfg = config.load_config(repo)
             custom_scanners = cfg.get("custom_scanners") or []
             if custom_scanners and (not kinds or "plugin" in kinds):
                 p_findings, p_warnings = plugins.run_custom_scanners(repo, custom_scanners, limit=per_kind)

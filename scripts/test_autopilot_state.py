@@ -7430,36 +7430,119 @@ class ShuabaoFieldFixTests(RepoTest):
     def test_miner_ignores_nested_git_repo_gitexclude_and_minified_bundles(self):
         from autopilot import miner
         # Nested cloned repo (even if not in .gitignore — e.g. only .git/info/exclude).
-        nested = self.repo / "auto-iterate-project"
+        nested = self.repo / "vendored-tool"
         (nested / "scripts").mkdir(parents=True, exist_ok=True)
         (nested / ".git").mkdir(parents=True, exist_ok=True)
         (nested / "scripts" / "tool.py").write_text("def hidden_fn():\n    try:\n        pass\n    except Exception:\n        pass\n", encoding="utf-8")
         exclude = self.repo / ".git" / "info" / "exclude"
-        exclude.write_text(exclude.read_text(encoding="utf-8") + "\nauto-iterate-project/\n", encoding="utf-8")
+        exclude.write_text(exclude.read_text(encoding="utf-8") + "\nvendored-tool/\n", encoding="utf-8")
 
-        # Minified/hashed Android asset bundle.
-        bundle = self.repo / "android" / "app" / "src" / "main" / "assets" / "public" / "assets"
-        bundle.mkdir(parents=True, exist_ok=True)
-        (bundle / "index-DujIXjVl.js").write_text("// TODO: fake\n" + "a=1;" * 400 + "\n", encoding="utf-8")
+        # Universal generated/minified signals (no project-specific path hardcoding).
+        gen = self.repo / "gen"
+        gen.mkdir(parents=True, exist_ok=True)
+        (gen / "index-DujIXjVl.js").write_text("// TODO: fake\n" + "a=1;" * 400 + "\n", encoding="utf-8")
+        (gen / "schema.ts").write_text("// @generated DO NOT EDIT\nexport function genFn() { return 1; }\n", encoding="utf-8")
+        (gen / "proto.pb.js").write_text("export function protoFn() { return 1; }\n", encoding="utf-8")
+
+        # Project-local opt-out directory handled purely via mine_exclude.
+        scratch = self.repo / "mockups"
+        scratch.mkdir(parents=True, exist_ok=True)
+        (scratch / "demo.ts").write_text("export function mockupFn() { return 0; }\n", encoding="utf-8")
 
         # Real TS source + test file.
         src = self.repo / "src"
         tests = src / "__tests__"
         tests.mkdir(parents=True, exist_ok=True)
-        (src / "loot.ts").write_text("export function untestedCalc() { return 42; }\nexport function testedCalc() { return 1; }\n", encoding="utf-8")
+        (src / "loot.ts").write_text(
+            "export const MAX_ITEMS = 99;\n"
+            "export const helperArrow = () => 2;\n"
+            "export function untestedCalc() { return 42; }\n"
+            "export function testedCalc() { return 1; }\n",
+            encoding="utf-8",
+        )
         (tests / "loot.test.ts").write_text("import { testedCalc } from '../loot'; testedCalc();\n", encoding="utf-8")
 
-        # Note: hotspot ignores pure markdown/images.
-        self.git("add", "src/loot.ts", "src/__tests__/loot.test.ts")
+        # Commit dotfile + docs + lockfile + real source to verify hotspot skips non-code.
+        (self.repo / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        (self.repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+        (self.repo / "package-lock.json").write_text("{}\n", encoding="utf-8")
+        self.git("add", "src/loot.ts", "src/__tests__/loot.test.ts", ".gitignore", "README.md", "package-lock.json", "mockups/demo.ts")
         self.git("commit", "-q", "-m", "add ts src")
+        # Second commit so churn counts >= 2 trigger hotspot for real code (still skipping dotfiles/non-code).
+        (src / "loot.ts").write_text(
+            (src / "loot.ts").read_text(encoding="utf-8") + "// churn\n",
+            encoding="utf-8",
+        )
+        (self.repo / ".gitignore").write_text("node_modules/\ndist/\n", encoding="utf-8")
+        (self.repo / "README.md").write_text("# Demo v2\n", encoding="utf-8")
+        (self.repo / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+        self.git("add", "src/loot.ts", ".gitignore", "README.md", "package-lock.json")
+        self.git("commit", "-q", "-m", "second churn commit")
 
-        res = miner.mine_repo(self.repo)
+        res = miner.mine_repo(self.repo, exclude_patterns=["mockups/"])
         all_files = [str(f.get("file") or "") for f in res["findings"]]
-        self.assertFalse(any("auto-iterate-project" in p for p in all_files), all_files)
+        self.assertFalse(any("vendored-tool" in p for p in all_files), all_files)
         self.assertFalse(any("index-DujIXjVl" in p for p in all_files), all_files)
+        self.assertFalse(any("gen/schema.ts" in p for p in all_files), all_files)
+        self.assertFalse(any("proto.pb.js" in p for p in all_files), all_files)
+        self.assertFalse(any("mockups/demo.ts" in p for p in all_files), all_files)
+
         gap_titles = [f["title"] for f in res["findings"] if f["kind"] == "test-gap"]
         self.assertTrue(any("`untestedCalc`" in t for t in gap_titles), gap_titles)
         self.assertFalse(any("`testedCalc`" in t for t in gap_titles), gap_titles)
+        self.assertFalse(any("`MAX_ITEMS`" in t for t in gap_titles), gap_titles)
+        # export function must rank ahead of export const arrow helper.
+        self.assertLess(
+            next(i for i, t in enumerate(gap_titles) if "`untestedCalc`" in t),
+            next(i for i, t in enumerate(gap_titles) if "`helperArrow`" in t),
+            gap_titles,
+        )
+
+        # Hotspot must skip dotfiles and non-code files universally.
+        hotspot_files = [f["file"] for f in res["findings"] if f["kind"] == "hotspot"]
+        self.assertNotIn(".gitignore", hotspot_files)
+        self.assertNotIn("README.md", hotspot_files)
+        self.assertNotIn("package-lock.json", hotspot_files)
+        self.assertIn("src/loot.ts", hotspot_files)
+
+        # Without mine_exclude, mockups/demo.ts is visible (no hardcoded path).
+        res_unfiltered = miner.mine_repo(self.repo, kinds=["test-gap"])
+        self.assertTrue(
+            any("`mockupFn`" in f["title"] for f in res_unfiltered["findings"]),
+            res_unfiltered["findings"],
+        )
+
+    def test_miner_fair_diversify_and_config_set_mine_exclude(self):
+        from autopilot import miner
+        src = self.repo / "src"
+        src.mkdir(parents=True, exist_ok=True)
+        # One noisy file with 6 empty catches, plus a second file with 1.
+        (src / "noisy.ts").write_text(
+            "".join("try { f(); } catch (e) {}\n" for _ in range(6)),
+            encoding="utf-8",
+        )
+        (src / "core.ts").write_text("try { g(); } catch (e) {}\n", encoding="utf-8")
+        self.git("add", "src/noisy.ts", "src/core.ts")
+        self.git("commit", "-q", "-m", "add swallowed files")
+
+        # Per-kind limit of 3 must include BOTH files via round-robin diversification.
+        got = miner.scan_swallowed(self.repo, limit=3)
+        files = {f["file"] for f in got}
+        self.assertEqual(files, {"src/noisy.ts", "src/core.ts"}, got)
+
+        # config-set --mine-exclude / --clear-mine-exclude work and stay in sync.
+        self.run_state("init")
+        r = self.run_state("config-set", "--mine-exclude", "mockups/", "--mine-exclude", "*.gen.ts")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.read_json("config.json")["mine_exclude"], ["mockups/", "*.gen.ts"])
+        # mine respects configured mine_exclude automatically.
+        (self.repo / "mockups").mkdir(parents=True, exist_ok=True)
+        (self.repo / "mockups" / "x.ts").write_text("try { h(); } catch (e) {}\n", encoding="utf-8")
+        m = json.loads(self.run_state("mine", "--kind", "swallowed", "--json").stdout)
+        self.assertFalse(any("mockups/x.ts" in (f.get("file") or "") for f in m["findings"]), m)
+        c = self.run_state("config-set", "--clear-mine-exclude")
+        self.assertEqual(c.returncode, 0, c.stderr)
+        self.assertEqual(self.read_json("config.json")["mine_exclude"], [])
 
     def test_profile_detects_web_game_and_real_npm_scripts(self):
         from autopilot import profiles as ap_profiles

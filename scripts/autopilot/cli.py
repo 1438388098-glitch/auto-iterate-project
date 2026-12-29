@@ -127,6 +127,8 @@ def build_parser():
                              help="Custom scanner command emitting JSON/JSONL findings (no shell=True; repeatable)")
     init_parser.add_argument("--custom-evaluator", dest="custom_evaluators", action="append", default=None,
                              help="Custom evaluator command emitting JSON numeric metrics (no shell=True; repeatable)")
+    init_parser.add_argument("--mine-exclude", dest="mine_exclude", action="append", default=None,
+                             help="Glob pattern excluded from deterministic mining and project map (repeatable)")
     init_arch_group = init_parser.add_mutually_exclusive_group()
     init_arch_group.add_argument("--auto-archive-completed", dest="auto_archive_completed",
                                  action="store_true", default=None,
@@ -488,6 +490,10 @@ def build_parser():
                                    help="Custom evaluator command emitting JSON numeric metrics (repeatable; replaces previous list)")
     config_set_parser.add_argument("--clear-custom-evaluators", dest="clear_custom_evaluators", action="store_true", default=False,
                                    help="Remove all custom evaluators")
+    config_set_parser.add_argument("--mine-exclude", dest="mine_exclude", action="append", default=None,
+                                   help="Glob pattern excluded from mining and project map (repeatable; replaces previous list)")
+    config_set_parser.add_argument("--clear-mine-exclude", dest="clear_mine_exclude", action="store_true", default=False,
+                                   help="Clear all mine_exclude patterns")
     arch_set_group = config_set_parser.add_mutually_exclusive_group()
     arch_set_group.add_argument("--auto-archive-completed", dest="auto_archive_completed",
                                 action="store_true", default=None,

@@ -61,6 +61,7 @@ def default_config(repo):
         "portfolio": None,
         "custom_scanners": [],
         "custom_evaluators": [],
+        "mine_exclude": [],
         "auto_archive_completed": False,
         "dashboard": {"enabled": False, "auto_open": True, "port": 0, "domain_map": None},
     }
@@ -193,7 +194,7 @@ _CONFIG_FIELD_RULES = (
         "auto", "python-pkg", "node-web", "rust-cli", "go-service",
         "game-project", "data-ml", "docs-content", "generic",
     )),
-    (("non_goals", "custom_scanners", "custom_evaluators"), "string_array", None),
+    (("non_goals", "custom_scanners", "custom_evaluators", "mine_exclude"), "string_array", None),
     (("auto_archive_completed",), "bool", None),
 )
 

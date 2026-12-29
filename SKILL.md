@@ -1,6 +1,6 @@
 ---
 name: auto-iterate-project
-version: 1.17.1
+version: 1.17.2
 description: Use when the user asks to autonomously and continuously iterate, improve, verify, and commit a git repository over multiple rounds without per-step approval (e.g., auto-iterate, continuous self-improvement, keep improving this project, 全自动迭代这个项目, 自动改进并提交这个仓库, 连续自动开发). Do NOT use for one-off bugfixes, single-file edits, doc-only changes, or step-by-step approval workflows.
 ---
 
@@ -63,7 +63,7 @@ All helper commands below mean `python <skill>/scripts/autopilot_state.py <cmd> 
 1. Verify git repo: `git rev-parse --is-inside-work-tree`. Stop if false.
 2. Run `detect-agent` and `diagnose`; inspect detected domain profile with `profile --repo <repo>`.
 3. Initialize when `.autopilot/state.json` is absent:
-   `init --repo <repo> [--branch-mode feature] [--max-rounds N] [--max-minutes N] [--deadline "<ISO|+8h|HH:MM>"] [--max-tokens N] [--max-expansion-waves N] [--goal "<goal>"] [--goals-from-prompt "<req>"] [--profile auto|<name>] [--portfolio 0.7,0.2,0.1] [--non-goal "<text>"] [--check-commands "<cmd>"] [--smoke-commands "<cmd>"] [--custom-scanner "<cmd>"] [--custom-evaluator "<cmd>"]`
+   `init --repo <repo> [--branch-mode feature] [--max-rounds N] [--max-minutes N] [--deadline "<ISO|+8h|HH:MM>"] [--max-tokens N] [--max-expansion-waves N] [--goal "<goal>"] [--goals-from-prompt "<req>"] [--profile auto|<name>] [--portfolio 0.7,0.2,0.1] [--non-goal "<text>"] [--mine-exclude "<glob>"] [--check-commands "<cmd>"] [--smoke-commands "<cmd>"] [--custom-scanner "<cmd>"] [--custom-evaluator "<cmd>"]`
    - Run `detect-verify` when unsure of test/smoke commands (`--apply` writes `check_commands`).
    - `branch_mode: feature` runs `ensure-branch` on resume.
 4. Resume unfinished runs from `.autopilot/state.json` (`read` + `check --brief`).

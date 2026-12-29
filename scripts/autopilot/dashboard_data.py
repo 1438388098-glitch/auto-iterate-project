@@ -320,17 +320,20 @@ FRAMEWORK_EXCLUDE_DIRS = {"node_modules", "__pycache__", "dist", "build",
                           "venv", ".venv", "target", "vendor", "out"}
 
 
-def _is_framework_noise(path):
+def _is_framework_noise(path, exclude_patterns=None):
+    """Project-agnostic generated/minified filename filter plus optional
+    project-configured `mine_exclude` globs (zero project-specific paths)."""
     low = path.lower()
-    return (
-        low.startswith("preview/shots/")
-        or low.startswith("docs/superpowers/")
-        or "/assets/public/" in low
-        or low.endswith((".min.js", ".min.css", ".map"))
-    )
+    if low.endswith((".min.js", ".min.css", ".bundle.js", ".map", ".d.ts")):
+        return True
+    if exclude_patterns:
+        from . import guard
+        if not guard.path_allowed(path, [], exclude_patterns):
+            return True
+    return False
 
 
-def scan_project_framework(repo, domain_map=None, gitio=None):
+def scan_project_framework(repo, domain_map=None, gitio=None, exclude_patterns=None):
     """init 时扫描仓库，产出项目总框架（域→模块→文件数），生长树据此绘制
     完整骨架而非只有轮次改过的文件。文件清单取 `git ls-files --cached
     --others --exclude-standard`（已跟踪 + 未忽略的新文件）；排除 .autopilot
@@ -349,7 +352,7 @@ def scan_project_framework(repo, domain_map=None, gitio=None):
         path = io._unquote_git_path(path.strip())
         if not path or path.startswith(io.AUTOPILOT_DIR + "/"):
             continue
-        if _is_framework_noise(path):
+        if _is_framework_noise(path, exclude_patterns):
             continue
         segments = path.split("/")
         if any(seg.startswith(".") or seg in FRAMEWORK_EXCLUDE_DIRS
